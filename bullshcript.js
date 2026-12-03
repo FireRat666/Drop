@@ -226,6 +226,23 @@
         // await landingCollider.AddComponent(new BS.BanterMaterial({ shaderName: "Standard", color: new BS.Vector4(1, 1, 1, 1) }));
     }
 
+    // FireRat's shared (i) info button (credits, setup guide, donate) in a panel's top right corner.
+    // Optional: if game-info.js doesn't load within a few seconds, there's no button.
+    async function addInfoButton(opts) {
+        const gameInfo = window.FireGameInfo || await new Promise((resolve) => {
+            const s = document.createElement('script');
+            s.src = 'https://donate.firer.at/game-info.js';
+            s.onload = () => resolve(window.FireGameInfo || null);
+            s.onerror = () => { console.log('No info button: game-info.js did not load'); resolve(null); };
+            setTimeout(() => resolve(window.FireGameInfo || null), 5000);
+            document.head.appendChild(s);
+        });
+        if (!gameInfo) return;
+        try {
+            await gameInfo.attach({ anchorScale: 1, game: 'Drop', guideUrl: 'https://drop.firer.at/', ...opts });
+        } catch (e) { console.log('Drop' + ': could not add the info button: ' + (e && e.message || e)); }
+    }
+
     async function buildRulesUI(parent) {
         const rulesObj = await new BS.GameObject({ 
             name: "RulesUI", 
@@ -285,6 +302,7 @@
             backgroundColor: 'rgba(0,0,0,0)',
             whiteSpace: 'normal'
         });
+        addInfoButton({ panel, root, anchor: rulesObj, panelPixels: [630, 410], mount: { parent, position: [-12, 2.7, 0], parentScale: 1 } });
     }
 
     async function buildControlsUI(parent) {
