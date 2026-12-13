@@ -958,7 +958,7 @@
             }
         }
 
-        const remaining = Math.max(0, Math.ceil((gameState.endTime - now) / 1000));
+        const remaining = Math.max(0, Math.ceil(msLeft() / 1000));
         let displayStr = "";
         let colorVisible = false;
         let colorVec = new BS.Vector4(1, 1, 1, 1);
@@ -990,7 +990,7 @@
             const hostUser = scene.users[gameState.currentHostUid];
             const requester = scene.users[gameState.hostStealRequesterUid];
             if (gameState.hostStealStartTime > 0 && requester) {
-                const remainingHost = Math.max(0, Math.ceil((TIMINGS.HOST_STEAL_DURATION - (now - gameState.hostStealStartTime)) / 1000));
+                const remainingHost = Math.max(0, Math.ceil((TIMINGS.HOST_STEAL_DURATION - ageOf(gameState.hostStealStartTime)) / 1000));
                 setHostText(`<color=#ff0000>STEALING HOST: ${remainingHost}s</color>\n(Requested by: ${requester.name})`);
             } else {
                 setHostText(hostUser ? `CURRENT HOST: ${hostUser.name}` : "NO HOST ASSIGNED");
@@ -1004,7 +1004,7 @@
     }
 
     function driveHostLogic(now) {
-        if (now < gameState.endTime) return;
+        if (msLeft() > 0) return;
 
         // Prevent update spam by acting as a transaction lock if the host has poor internet
         if (now - lastHostActionTime < 1000) return;
@@ -1037,7 +1037,24 @@
         updateState({ status: "SHOWING", round: roundNum, seed: seed, targetColorIndex: targetColorIndex, endTime: Date.now() + (duration * 1000) });
     }
 
+    // --- Times from other players ---
+    // endTime comes from the host's clock, and players' clocks can be seconds or minutes apart, which in
+    // a reaction game decides who survives. So the time left in a phase is counted on this device's
+    // clock from when it first saw that phase: phaseMs minus the time since then.
+    const firstSeen = new Map();
+    function ageOf(ts) {
+        if (!firstSeen.has(ts)) firstSeen.set(ts, Date.now());
+        return Date.now() - firstSeen.get(ts);
+    }
+    function msLeft() {
+        if (typeof gameState.phaseMs !== 'number') return gameState.endTime - Date.now(); // saved by an older version
+        return gameState.phaseMs - ageOf(gameState.endTime);
+    }
+
     function updateState(patch) {
+        // Every phase end also goes out as a length (phaseMs), so other players can time it on their
+        // own clocks (see msLeft).
+        if (patch.endTime !== undefined) patch.phaseMs = Math.max(0, patch.endTime - Date.now());
         Object.assign(gameState, patch);
         scene.SetPublicSpaceProps({ [STATE_KEY]: JSON.stringify(gameState) });
         updateButtonVisibility();
