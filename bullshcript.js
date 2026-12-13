@@ -1259,23 +1259,8 @@
             side: BS.MaterialSide.Front
         }));
         const outerTransform = await outerSphere.AddComponent(new BS.Transform());
-        // --- Inner Sphere (Transparent Overlay) ---
-        const innerSphere = await new BS.GameObject({ name: "InnerSky", parent: skyboxRoot}).Async();
-        // Slightly smaller radius to avoid Z-fighting
-        await innerSphere.AddComponent(new BS.BanterSphere({ radius: 290}));
-        await innerSphere.AddComponent(new BS.BanterInvertedMesh());
-        await innerSphere.AddComponent(new BS.BanterMaterial({
-            // Use a transparent unlit shader. "Sprites/Default" or "Unlit/Transparent" usually work well in Unity/Banter.
-            shaderName: "Unlit/Transparent", 
-            texture: "https://drop.firer.at/Assets/StarField_4K.png",
-            color: new BS.Vector4(1, 1, 1, 0.8), // Slight tint/transparency
-            side: BS.MaterialSide.Front
-        }));
-        const innerTransform = await innerSphere.AddComponent(new BS.Transform());
         // --- The Animation Loop ---
         let outerRotY = 0;
-        let innerRotX = 0;
-        let innerRotY = 0;
         
         let lastSkyTime = performance.now();
         function animate() {
@@ -1284,18 +1269,12 @@
             if (nowMs - lastSkyTime < 50) return;
             const frames = (nowMs - lastSkyTime) / (1000 / 90);   // same speed as before at 90 fps
             lastSkyTime = nowMs;
-            // Different rotation speeds and axes create the shifting effect
             outerRotY += 0.001 * frames;
-            innerRotX += 0.0005 * frames;
-            innerRotY -= 0.0015 * frames;
             
             // Wrap angles to prevent floating point imprecision over hours
             if (outerRotY >= 360) outerRotY -= 360;
-            if (innerRotX >= 360) innerRotX -= 360;
-            if (innerRotY <= -360) innerRotY += 360;
             // Apply rotations
             outerTransform.localEulerAngles = new BS.Vector3(0, outerRotY, 0);
-            innerTransform.localEulerAngles = new BS.Vector3(innerRotX, innerRotY, 0);
         }
         // Start the loop
         animate();
