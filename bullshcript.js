@@ -8,6 +8,16 @@
     let TILE_SIZE = 3;
     const GAME_HEIGHT = 10;
     const LOBBY_POS_RAW = { x: 0, y: 10.1, z: -40 };
+    const ZONE_KEY_PREFIX = "drop_zone:";  // "join" while that player stands on the JOIN pad
+    const OUT_KEY_PREFIX = "drop_out:";    // the gameId of the game that player dropped out of
+    // Two pads on the lobby floor (x, z from the lobby centre). Stand on JOIN to be in the next
+    // game. SPECTATE is where you're sent after falling, so you don't end up in the next game by accident.
+    const PAD_SIZE = 4;
+    const PADS = {
+        join: { x: -5, z: 0, color: [0.1, 0.75, 0.2, 1] },
+        spectate: { x: 5, z: 0, color: [0.2, 0.4, 0.9, 1] }
+    };
+    const ARENA_HALF = 12;                 // both grid sizes cover the same 24 m square
 
     let COLORS = [
         { name: "Red", vec: [1, 0.1, 0.1, 1] },
@@ -25,6 +35,9 @@
         SHOWING: 7,
         DROPPED: 2,
         RESETTING: 3,
+        COUNTDOWN: 10,      // after START GAME, time to step onto or off the JOIN pad
+        FIRST_ROUND: 5,     // after the teleport, before the first colour shows
+        LEFT_ARENA: 2000,
         HOST_STEAL_DURATION: 30000
     };
 
@@ -61,6 +74,12 @@
     let lastHostState = null;
     let lastHostUid = null;
     let visibilityInitialized = false;
+    let lastSentBack = 0;
+    let localPose = null;        // { x, y, z } from pose-update
+    let lastZoneSent;            // what we last wrote to ZONE_KEY_PREFIX + uid
+    const padLabels = {};        // join / spectate -> BanterText
+    // This player's part in the current game
+    let myGame = { id: 0, arrived: false, outsideSince: 0, tries: 0, lastTeleport: 0, out: false };
 
     // UI State
     let uiState = {
@@ -173,6 +192,7 @@
             horizontalAlignment: BS.HorizontalAlignment.Center
         }));
 
+        await buildPads(floor);
         await buildRulesUI(floor);
         await buildControlsUI(floor);
         await buildLeaderboardUI(floor);
@@ -185,7 +205,6 @@
         arenaTracker.On("trigger-enter", (e) => {
             if (e.detail.user && e.detail.user.isLocal) {
                 isLocalInArena = true;
-                if (gameState.status === "LOBBY") updateState({ status: "RESETTING", endTime: Date.now() + 5000 });
             }
         });
         arenaTracker.On("trigger-exit", (e) => {
@@ -211,7 +230,8 @@
                     const run = (pendingSurvival && now - pendingSurvival.at < 10000) ? pendingSurvival : null;
                     pendingSurvival = null;
                     updateUserStats(run ? run.time : 0, run ? run.hard : gameModeAtStart, run ? run.grid : gameGridModeAtStart, true);
-                    scene.TeleportTo(new BS.Vector3(LOBBY_POS_RAW.x, LOBBY_POS_RAW.y, LOBBY_POS_RAW.z), 0, true);
+                    reportOut("fell");
+                    teleportToSpectate();
                 }
             }
             if (isHost() && e.detail.user) {
@@ -224,6 +244,22 @@
         environmentElements.landingCollider = landingCollider;
         await landingCollider.AddComponent(new BS.BoxCollider({ size: new BS.Vector3(GRID_SIZE * TILE_SIZE, 0.5, GRID_SIZE * TILE_SIZE) }));
         // await landingCollider.AddComponent(new BS.BanterMaterial({ shaderName: "Standard", color: new BS.Vector4(1, 1, 1, 1) }));
+    }
+
+    // JOIN and SPECTATE pads on the lobby floor, each with a floating label.
+    async function buildPads(floor) {
+        for (const [id, pad] of Object.entries(PADS)) {
+            const obj = await new BS.GameObject({ name: `Pad_${id}`, parent: floor, localPosition: new BS.Vector3(pad.x, 0.26, pad.z) }).Async();
+            await obj.AddComponent(new BS.BanterBox({ width: PAD_SIZE, height: 0.03, depth: PAD_SIZE }));
+            await obj.AddComponent(new BS.BanterMaterial({ shaderName: "Unlit/Diffuse", color: new BS.Vector4(pad.color[0], pad.color[1], pad.color[2], 1) }));
+            const labelObj = await new BS.GameObject({ name: `PadLabel_${id}`, parent: obj, localPosition: new BS.Vector3(0, 2.6, PAD_SIZE / 2) }).Async();
+            padLabels[id] = await labelObj.AddComponent(new BS.BanterText({
+                text: id === "join" ? "JOIN" : "SPECTATE",
+                fontSize: 2.5,
+                color: new BS.Vector4(pad.color[0] + 0.3, pad.color[1] + 0.3, pad.color[2] + 0.3, 1),
+                horizontalAlignment: BS.HorizontalAlignment.Center
+            }));
+        }
     }
 
     // FireRat's shared (i) info button (credits, setup guide, donate) in a panel's top right corner.
@@ -294,7 +330,7 @@
 
         const body = panel.CreateLabel(undefined, root);
         await body.Async();
-        body.text = "1. The Host clicks START GAME to teleport everyone into the arena.\n2. Look at the displays for the TARGET COLOR.\n3. Stand on a matching tile before time runs out.\n4. All other tiles will drop!\n5. Survive as long as you can.\n6. Timer get's shorter each round.\n\nHOST CONTROLS:\n- Claim Host: Take control of game settings. Anyone can claim.\n- Tile Size: Switch between an 8x8 or 12x12 grid (lobby only).\n- Initial Timer: Set the first round's duration (10s, 7s, or 5s).\n- Hard Mode: Randomizes the board colors every round!\n- Reset: End the current game and return to the lobby.";
+        body.text = "1. Stand on the green JOIN pad to play. Everywhere else you just watch.\n   The Host clicks START GAME, then everyone on the pad after 10 seconds is teleported in.\n2. Look at the displays for the TARGET COLOR.\n3. Stand on a matching tile before time runs out.\n4. All other tiles will drop!\n5. Survive as long as you can.\n6. Timer get's shorter each round.\n\nHOST CONTROLS:\n- Claim Host: Take control of game settings. Anyone can claim.\n- Tile Size: Switch between an 8x8 or 12x12 grid (lobby only).\n- Initial Timer: Set the first round's duration (10s, 7s, or 5s).\n- Hard Mode: Randomizes the board colors every round!\n- Reset: End the current game and return to the lobby.";
         body.SetStyles({
             fontSize: '18px',
             textAlign: 'center',
@@ -395,22 +431,15 @@
 
         await createUIButton(hostPanel, hostRoot, "START GAME", '#0080ff', true, () => {
             if (!isHost()) return;
+            // Starts a countdown; whoever is on the JOIN pad when it ends plays (see driveHostLogic).
             if (gameState.status === "LOBBY" || gameState.status === "WINNER") {
-                const uids = Object.keys(scene.users || {});
-                updateState({ 
-                    status: "RESETTING", 
-                    endTime: Date.now() + 8000,
-                    activePlayersList: uids,
-                    initialPlayersCount: uids.length,
-                    gameId: Date.now(),
-                    winnerUid: null
-                });
+                updateState({ status: "COUNTDOWN", endTime: Date.now() + TIMINGS.COUNTDOWN * 1000, round: 0, winnerUid: null });
             }
         });
 
         await createUIButton(hostPanel, hostRoot, "RESET", '#808080', true, () => {
             if (!isHost()) return;
-            updateState({ status: "LOBBY", round: 0, winnerUid: null });
+            updateState({ status: "LOBBY", round: 0, winnerUid: null, activePlayersList: [] });
         });
     }
 
@@ -639,6 +668,10 @@
     }
 
     function setupNetworking() {
+        scene.On("pose-update", (e) => {
+            const h = e && e.detail && e.detail.head;
+            if (h && h.position) localPose = { x: h.position.x, y: h.position.y, z: h.position.z };
+        });
         scene.On("space-state-changed", (e) => {
             if (e.detail.changes.some(c => c.property === STATE_KEY)) sync();
             updateScoreboard();
@@ -714,12 +747,123 @@
 
         if (gameState.gameId && gameState.gameId !== lastProcessedGameId) {
             lastProcessedGameId = gameState.gameId;
-            if (gameState.activePlayersList && gameState.activePlayersList.includes(scene.localUser.uid)) {
-                const rx = (Math.random() * 6) - 3;
-                const rz = (Math.random() * 6) - 3;
-                scene.TeleportTo(new BS.Vector3(rx, GAME_HEIGHT + 2, rz), 0, true);
-            }
+            myGame = { id: gameState.gameId, arrived: false, outsideSince: 0, tries: 0, lastTeleport: 0, out: false };
+            if (isInGame()) teleportIntoArena();
         }
+    }
+
+    // --- Joining, teleporting and dropping out ---
+    const pub = () => (scene.spaceState && scene.spaceState.public) || {};
+    const gameRunning = () => ["RESETTING", "SHOWING", "DROPPED"].includes(gameState.status) && !!gameState.gameId;
+    const isInGame = () => gameRunning() && (gameState.activePlayersList || []).includes(scene.localUser.uid) && !myGame.out;
+
+    function poseInArena() {
+        const p = localPose;
+        return !!p && Math.abs(p.x) < ARENA_HALF + 0.5 && Math.abs(p.z) < ARENA_HALF + 0.5 && p.y > GAME_HEIGHT - 1.5 && p.y < GAME_HEIGHT + 8;
+    }
+
+    // Which lobby pad you're standing on, if any (desktop reports about foot height, VR the real head).
+    function localPad() {
+        const p = localPose;
+        if (!p) return null;
+        const dy = p.y - LOBBY_POS_RAW.y;
+        if (dy < -1 || dy > 2.8) return null;
+        for (const [id, pad] of Object.entries(PADS)) {
+            if (Math.abs(p.x - (LOBBY_POS_RAW.x + pad.x)) <= PAD_SIZE / 2 && Math.abs(p.z - (LOBBY_POS_RAW.z + pad.z)) <= PAD_SIZE / 2) return id;
+        }
+        return null;
+    }
+
+    const joiners = () => Object.keys(scene.users || {}).filter(uid => pub()[ZONE_KEY_PREFIX + uid] === "join").sort();
+
+    function teleportToSpectate() {
+        const pad = PADS.spectate;
+        scene.TeleportTo(new BS.Vector3(LOBBY_POS_RAW.x + pad.x, LOBBY_POS_RAW.y, LOBBY_POS_RAW.z + pad.z), 0, true);
+    }
+
+    // Raise the tiles at once (they may still be down from the last game, which made you fall straight
+    // through to the lobby on START), then teleport onto them.
+    function teleportIntoArena() {
+        if (dropAnim.tf) {
+            if (dropAnim.raf) { cancelAnimationFrame(dropAnim.raf); dropAnim.raf = 0; }
+            dropAnim.y = 0; dropAnim.to = 0;
+            dropAnim.tf.localPosition = new BS.Vector3(0, 0, 0);
+        }
+        myGame.tries++;
+        myGame.lastTeleport = Date.now();
+        const rx = (Math.random() * 6) - 3;
+        const rz = (Math.random() * 6) - 3;
+        scene.TeleportTo(new BS.Vector3(rx, GAME_HEIGHT + 2, rz), 0, true);
+    }
+
+    // Tell the host you're out of this game, so it ends when nobody is left on the tiles.
+    function reportOut(why) {
+        if (!gameRunning() || myGame.out || !(gameState.activePlayersList || []).includes(scene.localUser.uid)) return;
+        myGame.out = true;
+        console.log(`DROP GAME: out of game ${gameState.gameId} (${why})`);
+        scene.SetPublicSpaceProps({ [OUT_KEY_PREFIX + scene.localUser.uid]: String(gameState.gameId) });
+    }
+
+    // Runs every update: keeps your pad up to date for the host, retries a teleport that didn't land,
+    // and counts you out if you've left the tiles some way the dead zone didn't catch.
+    function watchLocalPlayer(now) {
+        const uid = scene.localUser && scene.localUser.uid;
+        if (!uid) return;
+        const zone = localPad() === "join" ? "join" : "";
+        if (zone !== lastZoneSent) {
+            lastZoneSent = zone;
+            scene.SetPublicSpaceProps({ [ZONE_KEY_PREFIX + uid]: zone });
+        }
+
+        if (!localPose) return;
+        if (!isInGame()) {
+            // Not playing but on the tiles (the winner after the game, or after a reset): back to the
+            // spectate pad, so nobody stands in the arena during a game they aren't in.
+            if (poseInArena() && gameState.status !== "WINNER" && now - lastSentBack > 3000) {
+                lastSentBack = now;
+                teleportToSpectate();
+            }
+            return;
+        }
+        if (poseInArena()) {
+            myGame.arrived = true;
+            myGame.outsideSince = 0;
+        } else if (myGame.arrived) {
+            if (!myGame.outsideSince) myGame.outsideSince = now;
+            else if (now - myGame.outsideSince > TIMINGS.LEFT_ARENA) {
+                captureSurvival();
+                const run = pendingSurvival;
+                pendingSurvival = null;
+                updateUserStats(run ? run.time : 0, run ? run.hard : gameModeAtStart, run ? run.grid : gameGridModeAtStart, true);
+                reportOut("left the arena");
+                teleportToSpectate();
+            }
+        } else if (now - myGame.lastTeleport > 2500) {
+            // Position updates lag a teleport a little; after that, try again, then give up.
+            if (myGame.tries < 3) teleportIntoArena();
+            else { reportOut("never reached the arena"); teleportToSpectate(); }
+        }
+    }
+
+    // Host: drop players who are out or have left the space.
+    function pruneActivePlayers() {
+        if (!gameRunning()) return;
+        const p = pub();
+        const gone = (gameState.activePlayersList || []).filter(uid => !scene.users[uid] || p[OUT_KEY_PREFIX + uid] === String(gameState.gameId));
+        if (gone.length) removePlayersFromActive(gone);
+    }
+
+    function updatePadLabels(now) {
+        if (!padLabels.join) return;
+        const n = joiners().length;
+        const who = `${n} player${n === 1 ? "" : "s"} on the pad`;
+        let join = `JOIN\n${who}`;
+        if (gameState.status === "COUNTDOWN") join = `JOIN\nStarting in ${Math.max(0, Math.ceil(msLeft() / 1000))}\n${who}`;
+        else if (gameRunning()) join = `JOIN\nnext game\n${who}`;
+        else join = `JOIN\nHost presses START\n${who}`;
+        if (padLabels.join._t !== join) { padLabels.join._t = join; padLabels.join.text = join; }
+        const spec = "SPECTATE\nwatch only";
+        if (padLabels.spectate._t !== spec) { padLabels.spectate._t = spec; padLabels.spectate.text = spec; }
     }
 
     function updateButtonVisibility() {
@@ -972,6 +1116,7 @@
                 lastTick = remaining;
             }
         } else if (gameState.status === "LOBBY") displayStr = "DROP GAME";
+        else if (gameState.status === "COUNTDOWN") displayStr = `STARTING\n${remaining}`;
         else if (gameState.status === "DROPPED") displayStr = "!!!";
         else if (gameState.status === "WINNER") {
             const winnerUser = scene.users[gameState.winnerUid];
@@ -1000,7 +1145,9 @@
         // Periodically update button visibility to ensure consistency
         updateButtonVisibility();
 
-        if (isHost()) driveHostLogic(now);
+        watchLocalPlayer(now);
+        updatePadLabels(now);
+        if (isHost()) { pruneActivePlayers(); driveHostLogic(now); }
     }
 
     function driveHostLogic(now) {
@@ -1010,12 +1157,25 @@
         if (now - lastHostActionTime < 1000) return;
         lastHostActionTime = now;
 
-        if (gameState.status === "SHOWING") updateState({ status: "DROPPED", endTime: now + (TIMINGS.DROPPED * 1000) });
+        if (gameState.status === "COUNTDOWN") {
+            const players = joiners();
+            if (players.length === 0) updateState({ status: "LOBBY", activePlayersList: [] });
+            else updateState({
+                status: "RESETTING",
+                round: 0,
+                endTime: now + TIMINGS.FIRST_ROUND * 1000,
+                activePlayersList: players,
+                initialPlayersCount: players.length,
+                gameId: now,
+                winnerUid: null
+            });
+        }
+        else if (gameState.status === "SHOWING") updateState({ status: "DROPPED", endTime: now + (TIMINGS.DROPPED * 1000) });
         else if (gameState.status === "DROPPED") {
             const nextSeed = gameState.hardMode ? Math.floor(Math.random() * 999999) : gameState.seed;
             updateState({ status: "RESETTING", seed: nextSeed, endTime: now + (TIMINGS.RESETTING * 1000) });
         } else if (gameState.status === "RESETTING") startNextRound(gameState.round + 1, gameState.seed);
-        else if (gameState.status === "WINNER") updateState({ status: "LOBBY", winnerUid: null });
+        else if (gameState.status === "WINNER") updateState({ status: "LOBBY", round: 0, winnerUid: null, activePlayersList: [] });
     }
 
     function startNextRound(roundNum, seed) {
@@ -1061,8 +1221,12 @@
     }
 
     function removePlayerFromActive(uid) {
-        if (!gameState.activePlayersList || !gameState.activePlayersList.includes(uid)) return;
-        const newList = gameState.activePlayersList.filter(id => id !== uid);
+        removePlayersFromActive([uid]);
+    }
+
+    function removePlayersFromActive(uids) {
+        if (!gameState.activePlayersList || !uids.some(uid => gameState.activePlayersList.includes(uid))) return;
+        const newList = gameState.activePlayersList.filter(id => !uids.includes(id));
         
         let patch = { activePlayersList: newList };
 
@@ -1073,6 +1237,7 @@
                 patch.endTime = Date.now() + 5000;
             } else if (newList.length === 0) {
                 patch.status = "LOBBY";
+                patch.round = 0;
             }
         }
         updateState(patch);
