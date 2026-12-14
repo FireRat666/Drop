@@ -212,7 +212,10 @@
                 isLocalInArena = false;
                 captureSurvival();
             }
-            if (isHost() && e.detail.user) {
+            // Not for the host themself: their own fall is recorded by the dead zone or the watchdog
+            // (watchLocalPlayer) first, then reported out. Removing them here could end a solo game
+            // before that, and the fall and survival time were lost.
+            if (isHost() && e.detail.user && !e.detail.user.isLocal) {
                 removePlayerFromActive(e.detail.user.uid);
             }
         });
