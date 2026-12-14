@@ -212,12 +212,9 @@
                 isLocalInArena = false;
                 captureSurvival();
             }
-            // Not for the host themself: their own fall is recorded by the dead zone or the watchdog
-            // (watchLocalPlayer) first, then reported out. Removing them here could end a solo game
-            // before that, and the fall and survival time were lost.
-            if (isHost() && e.detail.user && !e.detail.user.isLocal) {
-                removePlayerFromActive(e.detail.user.uid);
-            }
+            // The host doesn't remove anyone here. Each player's own dead zone or watchdog
+            // (watchLocalPlayer) records their fall first and then reports them out (pruneActivePlayers).
+            // Removing them here could end the game before that, and the fall and time were lost.
         });
 
         // Death Zone
@@ -785,7 +782,8 @@
     // Raise the tiles at once (they may still be down from the last game, which made you fall straight
     // through to the lobby on START), then teleport onto them.
     function teleportIntoArena() {
-        if (dropAnim.tf) {
+        // Only before the first round: a retry later must not pull up tiles that are dropping.
+        if (dropAnim.tf && gameState.status === "RESETTING" && !gameState.round) {
             if (dropAnim.raf) { cancelAnimationFrame(dropAnim.raf); dropAnim.raf = 0; }
             dropAnim.y = 0; dropAnim.to = 0;
             dropAnim.tf.localPosition = new BS.Vector3(0, 0, 0);
