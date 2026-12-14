@@ -79,7 +79,7 @@
     let lastZoneSent;            // what we last wrote to ZONE_KEY_PREFIX + uid
     const padLabels = {};        // join / spectate -> BanterText
     // This player's part in the current game
-    let myGame = { id: 0, arrived: false, outsideSince: 0, tries: 0, lastTeleport: 0, out: false };
+    let myGame = { id: 0, joined: false, arrived: false, outsideSince: 0, tries: 0, lastTeleport: 0, out: false };
 
     // UI State
     let uiState = {
@@ -226,10 +226,7 @@
                 const now = Date.now();
                 if (now - lastFallTime > 1000) {
                     lastFallTime = now;
-                    captureSurvival();
-                    const run = (pendingSurvival && now - pendingSurvival.at < 10000) ? pendingSurvival : null;
-                    pendingSurvival = null;
-                    updateUserStats(run ? run.time : 0, run ? run.hard : gameModeAtStart, run ? run.grid : gameGridModeAtStart, true);
+                    recordFall();
                     reportOut("fell");
                     teleportToSpectate();
                 }
@@ -433,7 +430,7 @@
             if (!isHost()) return;
             // Starts a countdown; whoever is on the JOIN pad when it ends plays (see driveHostLogic).
             if (gameState.status === "LOBBY" || gameState.status === "WINNER") {
-                updateState({ status: "COUNTDOWN", endTime: Date.now() + TIMINGS.COUNTDOWN * 1000, round: 0, winnerUid: null });
+                updateState({ status: "COUNTDOWN", endTime: Date.now() + TIMINGS.COUNTDOWN * 1000, round: 0, winnerUid: null, activePlayersList: [] });
             }
         });
 
@@ -747,8 +744,9 @@
 
         if (gameState.gameId && gameState.gameId !== lastProcessedGameId) {
             lastProcessedGameId = gameState.gameId;
-            myGame = { id: gameState.gameId, arrived: false, outsideSince: 0, tries: 0, lastTeleport: 0, out: false };
-            if (isInGame()) teleportIntoArena();
+            myGame = { id: gameState.gameId, joined: false, arrived: false, outsideSince: 0, tries: 0, lastTeleport: 0, out: false };
+            myGame.joined = isInGame();
+            if (myGame.joined) teleportIntoArena();
         }
     }
 
@@ -796,6 +794,15 @@
         scene.TeleportTo(new BS.Vector3(rx, GAME_HEIGHT + 2, rz), 0, true);
     }
 
+    // Save the fall and the run's survival time (shared by the dead zone and the watchdog).
+    function recordFall() {
+        const now = Date.now();
+        captureSurvival();
+        const run = (pendingSurvival && now - pendingSurvival.at < 10000) ? pendingSurvival : null;
+        pendingSurvival = null;
+        updateUserStats(run ? run.time : 0, run ? run.hard : gameModeAtStart, run ? run.grid : gameGridModeAtStart, true);
+    }
+
     // Tell the host you're out of this game, so it ends when nobody is left on the tiles.
     function reportOut(why) {
         if (!gameRunning() || myGame.out || !(gameState.activePlayersList || []).includes(scene.localUser.uid)) return;
@@ -821,6 +828,9 @@
             // spectate pad, so nobody stands in the arena during a game they aren't in.
             if (poseInArena() && gameState.status !== "WINNER" && now - lastSentBack > 3000) {
                 lastSentBack = now;
+                // Taken off the player list while still on the tiles (e.g. the host's own collider saw
+                // them leave): count it as a fall and keep the run, as the dead zone would have.
+                if (gameRunning() && myGame.joined && !myGame.out) { myGame.out = true; recordFall(); }
                 teleportToSpectate();
             }
             return;
@@ -831,10 +841,7 @@
         } else if (myGame.arrived) {
             if (!myGame.outsideSince) myGame.outsideSince = now;
             else if (now - myGame.outsideSince > TIMINGS.LEFT_ARENA) {
-                captureSurvival();
-                const run = pendingSurvival;
-                pendingSurvival = null;
-                updateUserStats(run ? run.time : 0, run ? run.hard : gameModeAtStart, run ? run.grid : gameGridModeAtStart, true);
+                recordFall();
                 reportOut("left the arena");
                 teleportToSpectate();
             }
