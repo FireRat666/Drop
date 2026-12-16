@@ -1234,6 +1234,13 @@
     }
 
     function removePlayersFromActive(uids) {
+        // Also drop anyone already known to be out (an out report seen, or gone from the space), so a
+        // winner is only declared from the players really left.
+        if (gameRunning()) {
+            const p = pub();
+            const out = (gameState.activePlayersList || []).filter(uid => !scene.users[uid] || p[OUT_KEY_PREFIX + uid] === String(gameState.gameId));
+            uids = [...new Set([...uids, ...out])];
+        }
         if (!gameState.activePlayersList || !uids.some(uid => gameState.activePlayersList.includes(uid))) return;
         const newList = gameState.activePlayersList.filter(id => !uids.includes(id));
         
