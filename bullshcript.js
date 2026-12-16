@@ -10,12 +10,11 @@
     const LOBBY_POS_RAW = { x: 0, y: 10.1, z: -40 };
     const ZONE_KEY_PREFIX = "drop_zone:";  // "join" while that player stands on the JOIN pad
     const OUT_KEY_PREFIX = "drop_out:";    // the gameId of the game that player dropped out of
-    // Two pads on the lobby floor (x, z from the lobby centre). Stand on JOIN to be in the next
-    // game. SPECTATE is where you're sent after falling, so you don't end up in the next game by accident.
+    // Pad on the lobby floor (x, z from the lobby centre). Stand on JOIN to be in the next
+    // game; everywhere else in the lobby you just watch.
     const PAD_SIZE = 4;
     const PADS = {
-        join: { x: -5, z: 0, color: [0.1, 0.75, 0.2, 1] },
-        spectate: { x: 5, z: 0, color: [0.2, 0.4, 0.9, 1] }
+        join: { x: -5, z: 0, color: [0.1, 0.75, 0.2, 1] }
     };
     const ARENA_HALF = 12;                 // both grid sizes cover the same 24 m square
 
@@ -35,7 +34,7 @@
         SHOWING: 7,
         DROPPED: 2,
         RESETTING: 3,
-        COUNTDOWN: 10,      // after START GAME, time to step onto or off the JOIN pad
+        COUNTDOWN: 5,       // after START GAME, time to step onto or off the JOIN pad
         FIRST_ROUND: 5,     // after the teleport, before the first colour shows
         LEFT_ARENA: 2000,
         HOST_STEAL_DURATION: 30000
@@ -77,7 +76,7 @@
     let lastSentBack = 0;
     let localPose = null;        // { x, y, z } from pose-update
     let lastZoneSent;            // what we last wrote to ZONE_KEY_PREFIX + uid
-    const padLabels = {};        // join / spectate -> BanterText
+    const padLabels = {};        // join -> BanterText
     // This player's part in the current game
     let myGame = { id: 0, joined: false, arrived: false, outsideSince: 0, tries: 0, lastTeleport: 0, out: false };
 
@@ -228,7 +227,7 @@
                     lastFallTime = now;
                     recordFall();
                     reportOut("fell");
-                    teleportToSpectate();
+                    teleportToLobby();
                 }
             }
             if (isHost() && e.detail.user) {
@@ -243,7 +242,7 @@
         // await landingCollider.AddComponent(new BS.BanterMaterial({ shaderName: "Standard", color: new BS.Vector4(1, 1, 1, 1) }));
     }
 
-    // JOIN and SPECTATE pads on the lobby floor, each with a floating label.
+    // JOIN pad on the lobby floor, with a floating label.
     async function buildPads(floor) {
         for (const [id, pad] of Object.entries(PADS)) {
             const obj = await new BS.GameObject({ name: `Pad_${id}`, parent: floor, localPosition: new BS.Vector3(pad.x, 0.26, pad.z) }).Async();
@@ -251,7 +250,7 @@
             await obj.AddComponent(new BS.BanterMaterial({ shaderName: "Unlit/Diffuse", color: new BS.Vector4(pad.color[0], pad.color[1], pad.color[2], 1) }));
             const labelObj = await new BS.GameObject({ name: `PadLabel_${id}`, parent: obj, localPosition: new BS.Vector3(0, 2.6, PAD_SIZE / 2) }).Async();
             padLabels[id] = await labelObj.AddComponent(new BS.BanterText({
-                text: id === "join" ? "JOIN" : "SPECTATE",
+                text: "JOIN",
                 fontSize: 2.5,
                 color: new BS.Vector4(pad.color[0] + 0.3, pad.color[1] + 0.3, pad.color[2] + 0.3, 1),
                 horizontalAlignment: BS.HorizontalAlignment.Center
@@ -280,11 +279,11 @@
         const rulesObj = await new BS.GameObject({ 
             name: "RulesUI", 
             parent: parent, 
-            localPosition: new BS.Vector3(-12, 2.7, 0), 
+            localPosition: new BS.Vector3(-12, 3.0, 0), 
             localEulerAngles: new BS.Vector3(0, -90, 0) 
         }).Async();
         
-        const panel = await rulesObj.AddComponent(new BS.BanterUI(new BS.Vector2(630, 410), false));
+        const panel = await rulesObj.AddComponent(new BS.BanterUI(new BS.Vector2(630, 540), false));
         const root = panel.CreateVisualElement();
         await root.Async();
         root.SetStyles({
@@ -327,7 +326,7 @@
 
         const body = panel.CreateLabel(undefined, root);
         await body.Async();
-        body.text = "1. Stand on the green JOIN pad to play. Everywhere else you just watch.\n   The Host clicks START GAME, then everyone on the pad after 10 seconds is teleported in.\n2. Look at the displays for the TARGET COLOR.\n3. Stand on a matching tile before time runs out.\n4. All other tiles will drop!\n5. Survive as long as you can.\n6. Timer get's shorter each round.\n\nHOST CONTROLS:\n- Claim Host: Take control of game settings. Anyone can claim.\n- Tile Size: Switch between an 8x8 or 12x12 grid (lobby only).\n- Initial Timer: Set the first round's duration (10s, 7s, or 5s).\n- Hard Mode: Randomizes the board colors every round!\n- Reset: End the current game and return to the lobby.";
+        body.text = "1. Stand on the green JOIN pad to play. Everywhere else you just watch.\n   The Host clicks START GAME, then everyone on the pad after 5 seconds is teleported in.\n2. Look at the displays for the TARGET COLOR.\n3. Stand on a matching tile before time runs out.\n4. All other tiles will drop!\n5. Survive as long as you can.\n6. Timer get's shorter each round.\n\nHOST CONTROLS:\n- Claim Host: Take control of game settings. Anyone can claim.\n- Tile Size: Switch between an 8x8 or 12x12 grid (lobby only).\n- Initial Timer: Set the first round's duration (10s, 7s, or 5s).\n- Hard Mode: Randomizes the board colors every round!\n- Reset: End the current game and return to the lobby.";
         body.SetStyles({
             fontSize: '18px',
             textAlign: 'center',
@@ -335,7 +334,7 @@
             backgroundColor: 'rgba(0,0,0,0)',
             whiteSpace: 'normal'
         });
-        addInfoButton({ panel, root, anchor: rulesObj, panelPixels: [630, 410], mount: { parent, position: [-12, 2.7, 0], parentScale: 1 } });
+        addInfoButton({ panel, root, anchor: rulesObj, panelPixels: [630, 540], mount: { parent, position: [-12, 3.0, 0], parentScale: 1 } });
     }
 
     async function buildControlsUI(parent) {
@@ -774,9 +773,8 @@
 
     const joiners = () => Object.keys(scene.users || {}).filter(uid => pub()[ZONE_KEY_PREFIX + uid] === "join").sort();
 
-    function teleportToSpectate() {
-        const pad = PADS.spectate;
-        scene.TeleportTo(new BS.Vector3(LOBBY_POS_RAW.x + pad.x, LOBBY_POS_RAW.y, LOBBY_POS_RAW.z + pad.z), 0, true);
+    function teleportToLobby() {
+        scene.TeleportTo(new BS.Vector3(LOBBY_POS_RAW.x, LOBBY_POS_RAW.y, LOBBY_POS_RAW.z), 0, true);
     }
 
     // Raise the tiles at once (they may still be down from the last game, which made you fall straight
@@ -826,13 +824,13 @@
         if (!localPose) return;
         if (!isInGame()) {
             // Not playing but on the tiles (the winner after the game, or after a reset): back to the
-            // spectate pad, so nobody stands in the arena during a game they aren't in.
+            // lobby, so nobody stands in the arena during a game they aren't in.
             if (poseInArena() && gameState.status !== "WINNER" && now - lastSentBack > 3000) {
                 lastSentBack = now;
                 // Taken off the player list while still on the tiles (e.g. the host's own collider saw
                 // them leave): count it as a fall and keep the run, as the dead zone would have.
                 if (gameRunning() && myGame.joined && !myGame.out) { myGame.out = true; recordFall(); }
-                teleportToSpectate();
+                teleportToLobby();
             }
             return;
         }
@@ -844,12 +842,12 @@
             else if (now - myGame.outsideSince > TIMINGS.LEFT_ARENA) {
                 recordFall();
                 reportOut("left the arena");
-                teleportToSpectate();
+                teleportToLobby();
             }
         } else if (now - myGame.lastTeleport > 2500) {
             // Position updates lag a teleport a little; after that, try again, then give up.
             if (myGame.tries < 3) teleportIntoArena();
-            else { reportOut("never reached the arena"); teleportToSpectate(); }
+            else { reportOut("never reached the arena"); teleportToLobby(); }
         }
     }
 
@@ -870,8 +868,6 @@
         else if (gameRunning()) join = `JOIN\nnext game\n${who}`;
         else join = `JOIN\nHost presses START\n${who}`;
         if (padLabels.join._t !== join) { padLabels.join._t = join; padLabels.join.text = join; }
-        const spec = "SPECTATE\nwatch only";
-        if (padLabels.spectate._t !== spec) { padLabels.spectate._t = spec; padLabels.spectate.text = spec; }
     }
 
     function updateButtonVisibility() {
