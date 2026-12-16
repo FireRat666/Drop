@@ -1212,13 +1212,18 @@
     }
     function msLeft() {
         if (typeof gameState.phaseMs !== 'number') return gameState.endTime - Date.now(); // saved by an older version
-        return gameState.phaseMs - ageOf(gameState.endTime);
+        return gameState.phaseMs - ageOf(gameState.phaseId || gameState.endTime); // phaseId: new for every phase
     }
 
     function updateState(patch) {
         // Every phase end also goes out as a length (phaseMs), so other players can time it on their
         // own clocks (see msLeft).
-        if (patch.endTime !== undefined) patch.phaseMs = Math.max(0, patch.endTime - Date.now());
+        if (patch.endTime !== undefined) {
+            patch.phaseMs = Math.max(0, patch.endTime - Date.now());
+            // Its own id, so two phases with the same endTime are timed apart, and other updates (which
+            // keep the id) don't restart the timer.
+            patch.phaseId = Math.random().toString(36).slice(2, 10);
+        }
         Object.assign(gameState, patch);
         scene.SetPublicSpaceProps({ [STATE_KEY]: JSON.stringify(gameState) });
         updateButtonVisibility();
