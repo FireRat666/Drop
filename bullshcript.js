@@ -694,6 +694,7 @@
         const raw = scene.spaceState.public[STATE_KEY];
         if (!raw) return;
         gameState = JSON.parse(raw);
+        notePhase();
         updateVisuals();
 
         if (gameState.gridMode && gameState.gridMode !== currentGridMode) {
@@ -1210,6 +1211,11 @@
         if (!firstSeen.has(ts)) firstSeen.set(ts, Date.now());
         return Date.now() - firstSeen.get(ts);
     }
+    // Starts the phase's age the moment this device publishes or receives it (not when something next
+    // asks how long is left), so a paused update loop doesn't restart an expired countdown.
+    function notePhase() {
+        if (typeof gameState.phaseMs === 'number') ageOf(gameState.phaseId || gameState.endTime);
+    }
     function msLeft() {
         if (typeof gameState.phaseMs !== 'number') return gameState.endTime - Date.now(); // saved by an older version
         return gameState.phaseMs - ageOf(gameState.phaseId || gameState.endTime); // phaseId: new for every phase
@@ -1225,6 +1231,7 @@
             patch.phaseId = Math.random().toString(36).slice(2, 10);
         }
         Object.assign(gameState, patch);
+        notePhase();
         scene.SetPublicSpaceProps({ [STATE_KEY]: JSON.stringify(gameState) });
         updateButtonVisibility();
     }
