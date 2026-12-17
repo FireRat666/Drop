@@ -380,7 +380,9 @@
             } else if (gameState.currentHostUid === scene.localUser.uid) {
                 updateState({ hostStealStartTime: 0, hostStealRequesterUid: null });
             } else {
-                updateState({ hostStealStartTime: netNow(), hostStealRequesterUid: scene.localUser.uid });
+                const t = netNow();
+                myStealStart = { ts: t, at: steadyNow() };
+                updateState({ hostStealStartTime: t, hostStealRequesterUid: scene.localUser.uid });
             }
         });
 
@@ -1071,7 +1073,11 @@
         const now = Date.now();
 
         if (gameState.hostStealStartTime > 0 && gameState.hostStealRequesterUid === scene.localUser?.uid) {
-            if (netNow() - gameState.hostStealStartTime >= TIMINGS.HOST_STEAL_DURATION) {
+            // Timed on this device's steady clock from when it asked (or, after a reload, from when it saw the
+            // request), so a clock change or a lost internet time can't end or stretch it.
+            const mine = myStealStart.ts === gameState.hostStealStartTime;
+            const stealAge = mine ? steadyNow() - myStealStart.at : ageOf(gameState.hostStealStartTime);
+            if (stealAge >= TIMINGS.HOST_STEAL_DURATION) {
                 updateState({ currentHostUid: scene.localUser.uid, hostStealStartTime: 0, hostStealRequesterUid: null });
             }
         }
@@ -1141,7 +1147,7 @@
             const requester = scene.users[gameState.hostStealRequesterUid];
             if (gameState.hostStealStartTime > 0 && requester) {
                 // The requester's own deadline (internet time, when both have it), so this shows when it really ends.
-                const stealAge = netTrusted() ? netNow() - gameState.hostStealStartTime : ageOf(gameState.hostStealStartTime);
+                const stealAge = netTrusted('hostStealStartTime') ? netNow() - gameState.hostStealStartTime : ageOf(gameState.hostStealStartTime);
                 const remainingHost = Math.max(0, Math.ceil((TIMINGS.HOST_STEAL_DURATION - stealAge) / 1000));
                 setHostText(`<color=#ff0000>STEALING HOST: ${remainingHost}s</color>\n(Requested by: ${requester.name})`);
             } else {
@@ -1207,58 +1213,75 @@
     // --- Shared internet time ---
     // Players' clocks can be minutes apart, so times saved in the game (a turn's start, a deadline) can't be
     // compared with this device's clock directly. When the game loads it asks the internet for the time
-    // (firer.at first, then public time servers) and works out how far this device's clock is off:
-    // netNow() is the corrected time. If no source answers, netNow() is this device's own clock and
-    // NET_TIME.synced stays false; times saved by a player without the internet time aren't trusted either
-    // (the game then times things from when this device first saw them, as before). One check is shared by
-    // every FireRat game on the page.
+    // (firer.at first, then public time servers) and netNow() is that time, kept running on a steady clock
+    // (performance.now, which changing the device's clock doesn't move). If no source answers, netNow() is
+    // this device's own clock and NET_TIME.synced stays false. A time saved in the game counts as internet
+    // time only if it was saved with a matching internet-time copy beside it; anything else is timed from when this device first saw
+    // it, as before. Every minute the steady clock is checked against the device's clock: if they have
+    // drifted apart (the clock was changed, or the device slept), the time is asked for again, and until it
+    // answers the game falls back to the device's clock. One check is shared by every FireRat game on the page.
     const NET_TIME = (() => {
         const w = typeof window !== 'undefined' ? window : {};
-        if (w.__firerNetTime) return w.__firerNetTime;
-        const clock = { offset: 0, synced: false, source: 'device' };
-        w.__firerNetTime = clock;
-        // Asks one source; returns how far this device's clock is behind it (ms), timed from the middle of
-        // the request.
+        if (w.__firerNetTime2) return w.__firerNetTime2;
+        const mono = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
+        const clock = { synced: false, source: 'device', base: null, offset: 0 };
+        w.__firerNetTime2 = clock;
+        clock.now = () => clock.synced && clock.base ? clock.base.net + (mono() - clock.base.mono) : Date.now();
+        // Asks one source; returns the internet time at the steady-clock moment the answer arrived (half the
+        // round trip after the server read its clock).
         const ask = async (url, read) => {
             const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
             const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
             try {
-                const t0 = Date.now();
+                const m0 = mono();
                 const res = await fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
-                const t1 = Date.now();
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const server = await read(res);
+                const m1 = mono();
                 if (!Number.isFinite(server)) throw new Error('no time in the answer');
-                return server - (t0 + t1) / 2;
+                return { net: server + (m1 - m0) / 2, mono: m1, wall: Date.now() };
             } finally { if (timer) clearTimeout(timer); }
         };
         const SOURCES = [
             // firer.at (GitHub Pages): its Date header, which a game can only read if the site lets other sites
             // see it (Access-Control-Expose-Headers: Date). It doesn't yet, so this is skipped quickly for now.
             ['firer.at', 'https://firer.at/', async r => { const d = r.headers.get('date'); return d ? Date.parse(d) + 500 : NaN; }], // whole seconds: +0.5 s on average
-            // Public time servers that any website may ask.
+            // Public time servers that any website may ask (no key).
             ['timeapi.io', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }],
-            ['timeapi.io (again)', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }],
-            ['worldtimeapi.org', 'https://worldtimeapi.org/api/timezone/Etc/UTC', async r => { const j = await r.json(); return Date.parse(j.utc_datetime); }]
+            ['utctime.app', 'https://utctime.app/api/now', async r => { const j = await r.json(); return Number(j.unix_ms); }],
+            ['timezone.io', 'https://worldtime.timezone.io/api/timezone/Etc/UTC', async r => { const j = await r.json(); return Date.parse(j.utc_datetime); }],
+            ['timeapi.io (again)', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }]
         ];
-        clock.ready = (async () => {
-            if (typeof fetch !== 'function') return;
+        const calibrate = async () => {
+            if (typeof fetch !== 'function') return false;
             for (const [name, url, read] of SOURCES) {
                 try {
-                    const offset = await ask(url, read);
-                    if (Math.abs(offset) > 30 * 24 * 3600 * 1000) throw new Error('implausible time');
-                    clock.offset = offset;
+                    const base = await ask(url, read);
+                    if (Math.abs(base.net - base.wall) > 30 * 24 * 3600 * 1000) throw new Error('implausible time');
+                    clock.base = base;
+                    clock.offset = base.net - base.wall;
                     clock.synced = true;
                     clock.source = name;
-                    console.log(`Internet time from ${name}: this device's clock is ${Math.round(-offset)} ms off`);
-                    return;
+                    console.log(`Internet time from ${name}: this device's clock is ${Math.round(-clock.offset)} ms off`);
+                    return true;
                 } catch (e) { console.warn(`Internet time from ${name} failed:`, e && e.message ? e.message : e); }
             }
             console.warn("No internet time: using this device's clock");
-        })();
+            return false;
+        };
+        clock.ready = calibrate();
+        let checking = false;
+        setInterval(async () => {
+            if (!clock.synced || checking) return;
+            const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
+            if (Math.abs(drift) < 2000) return;
+            checking = true;
+            clock.synced = false; // until it answers again, everything is timed as without internet time
+            try { await calibrate(); } finally { checking = false; }
+        }, 60000);
         return clock;
     })();
-    const netNow = () => Date.now() + NET_TIME.offset;
+    const netNow = () => Math.round(NET_TIME.now());
 
     // --- Times from other players ---
     // endTime comes from the host's clock, and players' clocks can be seconds or minutes apart, which in
@@ -1274,9 +1297,16 @@
     function notePhase() {
         if (typeof gameState.phaseMs === 'number') ageOf(gameState.phaseId || gameState.endTime);
     }
-    // True when the saved times are internet time and this device has it too: then everyone times a phase to
-    // the same moment the host does (its endTime), whenever the state reached them.
-    function netTrusted() { return NET_TIME.synced && gameState.netTime === true; }
+    // True when a saved time (endTime, hostStealStartTime) was saved as internet time, which its copy under
+    // the same name plus "Net" says, and this device has it too: then everyone times a phase to the same
+    // moment the host does (its endTime), whenever the state reached them.
+    function netTrusted(key = 'endTime') {
+        const t = gameState[key];
+        return NET_TIME.synced && typeof t === 'number' && t > 0 && gameState[key + 'Net'] === t;
+    }
+    // This device's steady clock (changing the device's clock doesn't move it).
+    function steadyNow() { return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now(); }
+    let myStealStart = { ts: 0, at: 0 }; // the host steal this device asked for
     function msLeft() {
         if (netTrusted() && typeof gameState.endTime === 'number') return gameState.endTime - netNow();
         if (typeof gameState.phaseMs !== 'number') return gameState.endTime - Date.now(); // saved by an older version
@@ -1292,7 +1322,10 @@
             // keep the id) don't restart the timer.
             patch.phaseId = Math.random().toString(36).slice(2, 10);
         }
-        patch.netTime = NET_TIME.synced; // whether its times (endTime, hostStealStartTime) are internet time
+        // A copy of each time it sets, when that is internet time (see netTrusted).
+        for (const key of ['endTime', 'hostStealStartTime']) {
+            if (patch[key] !== undefined) patch[key + 'Net'] = NET_TIME.synced && patch[key] > 0 ? patch[key] : null;
+        }
         Object.assign(gameState, patch);
         notePhase();
         scene.SetPublicSpaceProps({ [STATE_KEY]: JSON.stringify(gameState) });
