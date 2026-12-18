@@ -790,7 +790,7 @@
             dropAnim.tf.localPosition = new BS.Vector3(0, 0, 0);
         }
         myGame.tries++;
-        myGame.lastTeleport = Date.now();
+        myGame.lastTeleport = steadyNow();
         const rx = (Math.random() * 6) - 3;
         const rz = (Math.random() * 6) - 3;
         scene.TeleportTo(new BS.Vector3(rx, GAME_HEIGHT + 2, rz), 0, true);
@@ -1158,7 +1158,7 @@
         // Periodically update button visibility to ensure consistency
         updateButtonVisibility();
 
-        watchLocalPlayer(now);
+        watchLocalPlayer(steadyNow()); // its timers are all on the steady clock
         updatePadLabels(now);
         if (isHost()) { pruneActivePlayers(); driveHostLogic(now); }
     }
@@ -1222,13 +1222,13 @@
     // answers the game falls back to the device's clock. One check is shared by every FireRat game on the page.
     const NET_TIME = (() => {
         const w = typeof window !== 'undefined' ? window : {};
-        if (w.__firerNetTime3) return w.__firerNetTime3;
+        if (w.__firerNetTime4) return w.__firerNetTime4;
         const mono = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
         const clock = { synced: false, source: 'device', base: null, offset: 0, mono };
         const listeners = new Set();
         clock.onChange = fn => { listeners.add(fn); };
         const changed = () => { for (const fn of listeners) { try { fn(); } catch (e) { console.error(e); } } };
-        w.__firerNetTime3 = clock;
+        w.__firerNetTime4 = clock;
         clock.now = () => clock.synced && clock.base ? clock.base.net + (mono() - clock.base.mono) : Date.now();
         // Asks one source; returns the internet time at the steady-clock moment the answer arrived (half the
         // round trip after the server read its clock).
@@ -1273,22 +1273,28 @@
             return false;
         };
         let checking = true; // one lookup at a time, the first one included
-        let failures = 0, nextTry = 0;
-        const failed = () => { failures++; nextTry = mono() + Math.min(600000, 60000 * 2 ** (failures - 1)); };
-        clock.ready = calibrate().then(ok => { checking = false; if (!ok) failed(); changed(); return ok; });
-        setInterval(async () => {
-            if (checking) return;
-            if (clock.synced) {
-                const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
-                if (Math.abs(drift) < 2000) return;
-            } else if (mono() < nextTry) return;
+        let failures = 0;
+        const lookup = async () => {
             checking = true;
             const was = clock.synced;
-            try {
-                if (await calibrate()) failures = 0;
-                else { clock.synced = false; failed(); } // the old answer is dropped only now
-            } finally { checking = false; }
+            let ok = false;
+            try { ok = await calibrate(); } finally { checking = false; }
+            if (ok) failures = 0;
+            else {
+                clock.synced = false; // the old answer (if any) is dropped only now
+                // Asked again after 1, 2, 4... minutes, at most every 10, by a timer of its own.
+                failures++;
+                setTimeout(() => { if (!checking && !clock.synced) lookup(); }, Math.min(600000, 60000 * 2 ** (failures - 1)));
+            }
             if (was || clock.synced) changed();
+            return ok;
+        };
+        clock.ready = lookup().then(ok => { if (!ok) changed(); return ok; });
+        // While it has the time, every minute: has the device's clock drifted from the steady clock?
+        setInterval(() => {
+            if (checking || !clock.synced) return;
+            const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
+            if (Math.abs(drift) >= 2000) lookup();
         }, 60000);
         return clock;
     })();
