@@ -1222,10 +1222,13 @@
     // answers the game falls back to the device's clock. One check is shared by every FireRat game on the page.
     const NET_TIME = (() => {
         const w = typeof window !== 'undefined' ? window : {};
-        if (w.__firerNetTime2) return w.__firerNetTime2;
+        if (w.__firerNetTime3) return w.__firerNetTime3;
         const mono = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
-        const clock = { synced: false, source: 'device', base: null, offset: 0 };
-        w.__firerNetTime2 = clock;
+        const clock = { synced: false, source: 'device', base: null, offset: 0, mono };
+        const listeners = new Set();
+        clock.onChange = fn => { listeners.add(fn); };
+        const changed = () => { for (const fn of listeners) { try { fn(); } catch (e) { console.error(e); } } };
+        w.__firerNetTime3 = clock;
         clock.now = () => clock.synced && clock.base ? clock.base.net + (mono() - clock.base.mono) : Date.now();
         // Asks one source; returns the internet time at the steady-clock moment the answer arrived (half the
         // round trip after the server read its clock).
@@ -1269,18 +1272,28 @@
             console.warn("No internet time: using this device's clock");
             return false;
         };
-        clock.ready = calibrate();
-        let checking = false;
+        let checking = true; // one lookup at a time, the first one included
+        let failures = 0, nextTry = 0;
+        const failed = () => { failures++; nextTry = mono() + Math.min(600000, 60000 * 2 ** (failures - 1)); };
+        clock.ready = calibrate().then(ok => { checking = false; if (!ok) failed(); changed(); return ok; });
         setInterval(async () => {
-            if (!clock.synced || checking) return;
-            const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
-            if (Math.abs(drift) < 2000) return;
+            if (checking) return;
+            if (clock.synced) {
+                const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
+                if (Math.abs(drift) < 2000) return;
+            } else if (mono() < nextTry) return;
             checking = true;
-            clock.synced = false; // until it answers again, everything is timed as without internet time
-            try { await calibrate(); } finally { checking = false; }
+            const was = clock.synced;
+            try {
+                if (await calibrate()) failures = 0;
+                else { clock.synced = false; failed(); } // the old answer is dropped only now
+            } finally { checking = false; }
+            if (was || clock.synced) changed();
         }, 60000);
         return clock;
     })();
+    // This device's steady clock (ms), for timing things locally: changing the device's clock doesn't move it.
+    const steadyNow = () => NET_TIME.mono();
     const netNow = () => Math.round(NET_TIME.now());
 
     // --- Times from other players ---
@@ -1289,8 +1302,8 @@
     // clock from when it first saw that phase: phaseMs minus the time since then.
     const firstSeen = new Map();
     function ageOf(ts) {
-        if (!firstSeen.has(ts)) firstSeen.set(ts, Date.now());
-        return Date.now() - firstSeen.get(ts);
+        if (!firstSeen.has(ts)) firstSeen.set(ts, steadyNow());
+        return steadyNow() - firstSeen.get(ts);
     }
     // Starts the phase's age the moment this device publishes or receives it (not when something next
     // asks how long is left), so a paused update loop doesn't restart an expired countdown.
@@ -1304,8 +1317,6 @@
         const t = gameState[key];
         return NET_TIME.synced && typeof t === 'number' && t > 0 && gameState[key + 'Net'] === t;
     }
-    // This device's steady clock (changing the device's clock doesn't move it).
-    function steadyNow() { return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now(); }
     let myStealStart = { ts: 0, at: 0 }; // the host steal this device asked for
     function msLeft() {
         if (netTrusted() && typeof gameState.endTime === 'number') return gameState.endTime - netNow();
