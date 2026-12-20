@@ -8,6 +8,15 @@
     let TILE_SIZE = 3;
     const GAME_HEIGHT = 10;
     const LOBBY_POS_RAW = { x: 0, y: 10.1, z: -40 };
+    const ZONE_KEY_PREFIX = "drop_zone:";  // "join" while that player stands on the JOIN pad
+    const OUT_KEY_PREFIX = "drop_out:";    // the gameId of the game that player dropped out of
+    // Pad on the lobby floor (x, z from the lobby centre). Stand on JOIN to be in the next
+    // game; everywhere else in the lobby you just watch.
+    const PAD_SIZE = 4;
+    const PADS = {
+        join: { x: -5, z: 0, color: [0.1, 0.75, 0.2, 1] }
+    };
+    const ARENA_HALF = 12;                 // both grid sizes cover the same 24 m square
 
     let COLORS = [
         { name: "Red", vec: [1, 0.1, 0.1, 1] },
@@ -25,6 +34,9 @@
         SHOWING: 7,
         DROPPED: 2,
         RESETTING: 3,
+        COUNTDOWN: 5,       // after START GAME, time to step onto or off the JOIN pad
+        FIRST_ROUND: 5,     // after the teleport, before the first colour shows
+        LEFT_ARENA: 2000,
         HOST_STEAL_DURATION: 30000
     };
 
@@ -61,6 +73,12 @@
     let lastHostState = null;
     let lastHostUid = null;
     let visibilityInitialized = false;
+    let lastSentBack = 0;
+    let localPose = null;        // { x, y, z } from pose-update
+    let lastZoneSent;            // what we last wrote to ZONE_KEY_PREFIX + uid
+    const padLabels = {};        // join -> BanterText
+    // This player's part in the current game
+    let myGame = { id: 0, joined: false, arrived: false, outsideSince: 0, tries: 0, lastTeleport: 0, out: false };
 
     // UI State
     let uiState = {
@@ -173,6 +191,7 @@
             horizontalAlignment: BS.HorizontalAlignment.Center
         }));
 
+        await buildPads(floor);
         await buildRulesUI(floor);
         await buildControlsUI(floor);
         await buildLeaderboardUI(floor);
@@ -185,7 +204,6 @@
         arenaTracker.On("trigger-enter", (e) => {
             if (e.detail.user && e.detail.user.isLocal) {
                 isLocalInArena = true;
-                if (gameState.status === "LOBBY") updateState({ status: "RESETTING", endTime: Date.now() + 5000 });
             }
         });
         arenaTracker.On("trigger-exit", (e) => {
@@ -193,9 +211,9 @@
                 isLocalInArena = false;
                 captureSurvival();
             }
-            if (isHost() && e.detail.user) {
-                removePlayerFromActive(e.detail.user.uid);
-            }
+            // The host doesn't remove anyone here. Each player's own dead zone or watchdog
+            // (watchLocalPlayer) records their fall first and then reports them out (pruneActivePlayers).
+            // Removing them here could end the game before that, and the fall and time were lost.
         });
 
         // Death Zone
@@ -207,11 +225,9 @@
                 const now = Date.now();
                 if (now - lastFallTime > 1000) {
                     lastFallTime = now;
-                    captureSurvival();
-                    const run = (pendingSurvival && now - pendingSurvival.at < 10000) ? pendingSurvival : null;
-                    pendingSurvival = null;
-                    updateUserStats(run ? run.time : 0, run ? run.hard : gameModeAtStart, run ? run.grid : gameGridModeAtStart, true);
-                    scene.TeleportTo(new BS.Vector3(LOBBY_POS_RAW.x, LOBBY_POS_RAW.y, LOBBY_POS_RAW.z), 0, true);
+                    recordFall();
+                    reportOut("fell");
+                    teleportToLobby();
                 }
             }
             if (isHost() && e.detail.user) {
@@ -224,6 +240,22 @@
         environmentElements.landingCollider = landingCollider;
         await landingCollider.AddComponent(new BS.BoxCollider({ size: new BS.Vector3(GRID_SIZE * TILE_SIZE, 0.5, GRID_SIZE * TILE_SIZE) }));
         // await landingCollider.AddComponent(new BS.BanterMaterial({ shaderName: "Standard", color: new BS.Vector4(1, 1, 1, 1) }));
+    }
+
+    // JOIN pad on the lobby floor, with a floating label.
+    async function buildPads(floor) {
+        for (const [id, pad] of Object.entries(PADS)) {
+            const obj = await new BS.GameObject({ name: `Pad_${id}`, parent: floor, localPosition: new BS.Vector3(pad.x, 0.26, pad.z) }).Async();
+            await obj.AddComponent(new BS.BanterBox({ width: PAD_SIZE, height: 0.03, depth: PAD_SIZE }));
+            await obj.AddComponent(new BS.BanterMaterial({ shaderName: "Unlit/Diffuse", color: new BS.Vector4(pad.color[0], pad.color[1], pad.color[2], 1) }));
+            const labelObj = await new BS.GameObject({ name: `PadLabel_${id}`, parent: obj, localPosition: new BS.Vector3(0, 2.6, PAD_SIZE / 2) }).Async();
+            padLabels[id] = await labelObj.AddComponent(new BS.BanterText({
+                text: "JOIN",
+                fontSize: 2.5,
+                color: new BS.Vector4(pad.color[0] + 0.3, pad.color[1] + 0.3, pad.color[2] + 0.3, 1),
+                horizontalAlignment: BS.HorizontalAlignment.Center
+            }));
+        }
     }
 
     // FireRat's shared (i) info button (credits, setup guide, donate) in a panel's top right corner.
@@ -247,11 +279,11 @@
         const rulesObj = await new BS.GameObject({ 
             name: "RulesUI", 
             parent: parent, 
-            localPosition: new BS.Vector3(-12, 2.7, 0), 
+            localPosition: new BS.Vector3(-12, 3.0, 0), 
             localEulerAngles: new BS.Vector3(0, -90, 0) 
         }).Async();
         
-        const panel = await rulesObj.AddComponent(new BS.BanterUI(new BS.Vector2(630, 410), false));
+        const panel = await rulesObj.AddComponent(new BS.BanterUI(new BS.Vector2(630, 540), false));
         const root = panel.CreateVisualElement();
         await root.Async();
         root.SetStyles({
@@ -294,7 +326,7 @@
 
         const body = panel.CreateLabel(undefined, root);
         await body.Async();
-        body.text = "1. The Host clicks START GAME to teleport everyone into the arena.\n2. Look at the displays for the TARGET COLOR.\n3. Stand on a matching tile before time runs out.\n4. All other tiles will drop!\n5. Survive as long as you can.\n6. Timer get's shorter each round.\n\nHOST CONTROLS:\n- Claim Host: Take control of game settings. Anyone can claim.\n- Tile Size: Switch between an 8x8 or 12x12 grid (lobby only).\n- Initial Timer: Set the first round's duration (10s, 7s, or 5s).\n- Hard Mode: Randomizes the board colors every round!\n- Reset: End the current game and return to the lobby.";
+        body.text = "1. Stand on the green JOIN pad to play. Everywhere else you just watch.\n   The Host clicks START GAME, then everyone on the pad after 5 seconds is teleported in.\n2. Look at the displays for the TARGET COLOR.\n3. Stand on a matching tile before time runs out.\n4. All other tiles will drop!\n5. Survive as long as you can.\n6. Timer get's shorter each round.\n\nHOST CONTROLS:\n- Claim Host: Take control of game settings. Anyone can claim.\n- Tile Size: Switch between an 8x8 or 12x12 grid (lobby only).\n- Initial Timer: Set the first round's duration (10s, 7s, or 5s).\n- Hard Mode: Randomizes the board colors every round!\n- Reset: End the current game and return to the lobby.";
         body.SetStyles({
             fontSize: '18px',
             textAlign: 'center',
@@ -302,7 +334,7 @@
             backgroundColor: 'rgba(0,0,0,0)',
             whiteSpace: 'normal'
         });
-        addInfoButton({ panel, root, anchor: rulesObj, panelPixels: [630, 410], mount: { parent, position: [-12, 2.7, 0], parentScale: 1 } });
+        addInfoButton({ panel, root, anchor: rulesObj, panelPixels: [630, 540], mount: { parent, position: [-12, 3.0, 0], parentScale: 1 } });
     }
 
     async function buildControlsUI(parent) {
@@ -348,7 +380,9 @@
             } else if (gameState.currentHostUid === scene.localUser.uid) {
                 updateState({ hostStealStartTime: 0, hostStealRequesterUid: null });
             } else {
-                updateState({ hostStealStartTime: now, hostStealRequesterUid: scene.localUser.uid });
+                const t = netNow();
+                myStealStart = { ts: t, at: steadyNow() };
+                updateState({ hostStealStartTime: t, hostStealRequesterUid: scene.localUser.uid });
             }
         });
 
@@ -395,22 +429,15 @@
 
         await createUIButton(hostPanel, hostRoot, "START GAME", '#0080ff', true, () => {
             if (!isHost()) return;
+            // Starts a countdown; whoever is on the JOIN pad when it ends plays (see driveHostLogic).
             if (gameState.status === "LOBBY" || gameState.status === "WINNER") {
-                const uids = Object.keys(scene.users || {});
-                updateState({ 
-                    status: "RESETTING", 
-                    endTime: Date.now() + 8000,
-                    activePlayersList: uids,
-                    initialPlayersCount: uids.length,
-                    gameId: Date.now(),
-                    winnerUid: null
-                });
+                updateState({ status: "COUNTDOWN", endTime: netNow() + TIMINGS.COUNTDOWN * 1000, round: 0, winnerUid: null, activePlayersList: [] });
             }
         });
 
         await createUIButton(hostPanel, hostRoot, "RESET", '#808080', true, () => {
             if (!isHost()) return;
-            updateState({ status: "LOBBY", round: 0, winnerUid: null });
+            updateState({ status: "LOBBY", round: 0, winnerUid: null, activePlayersList: [] });
         });
     }
 
@@ -639,6 +666,10 @@
     }
 
     function setupNetworking() {
+        scene.On("pose-update", (e) => {
+            const h = e && e.detail && e.detail.head;
+            if (h && h.position) localPose = { x: h.position.x, y: h.position.y, z: h.position.z };
+        });
         scene.On("space-state-changed", (e) => {
             if (e.detail.changes.some(c => c.property === STATE_KEY)) sync();
             updateScoreboard();
@@ -665,6 +696,7 @@
         const raw = scene.spaceState.public[STATE_KEY];
         if (!raw) return;
         gameState = JSON.parse(raw);
+        notePhase();
         updateVisuals();
 
         if (gameState.gridMode && gameState.gridMode !== currentGridMode) {
@@ -714,12 +746,131 @@
 
         if (gameState.gameId && gameState.gameId !== lastProcessedGameId) {
             lastProcessedGameId = gameState.gameId;
-            if (gameState.activePlayersList && gameState.activePlayersList.includes(scene.localUser.uid)) {
-                const rx = (Math.random() * 6) - 3;
-                const rz = (Math.random() * 6) - 3;
-                scene.TeleportTo(new BS.Vector3(rx, GAME_HEIGHT + 2, rz), 0, true);
-            }
+            myGame = { id: gameState.gameId, joined: false, arrived: false, outsideSince: 0, tries: 0, lastTeleport: 0, out: false };
+            myGame.joined = isInGame();
+            if (myGame.joined) teleportIntoArena();
         }
+    }
+
+    // --- Joining, teleporting and dropping out ---
+    const pub = () => (scene.spaceState && scene.spaceState.public) || {};
+    const gameRunning = () => ["RESETTING", "SHOWING", "DROPPED"].includes(gameState.status) && !!gameState.gameId;
+    const isInGame = () => gameRunning() && (gameState.activePlayersList || []).includes(scene.localUser.uid) && !myGame.out;
+
+    function poseInArena() {
+        const p = localPose;
+        return !!p && Math.abs(p.x) < ARENA_HALF + 0.5 && Math.abs(p.z) < ARENA_HALF + 0.5 && p.y > GAME_HEIGHT - 1.5 && p.y < GAME_HEIGHT + 8;
+    }
+
+    // Which lobby pad you're standing on, if any (desktop reports about foot height, VR the real head).
+    function localPad() {
+        const p = localPose;
+        if (!p) return null;
+        const dy = p.y - LOBBY_POS_RAW.y;
+        if (dy < -1 || dy > 2.8) return null;
+        for (const [id, pad] of Object.entries(PADS)) {
+            if (Math.abs(p.x - (LOBBY_POS_RAW.x + pad.x)) <= PAD_SIZE / 2 && Math.abs(p.z - (LOBBY_POS_RAW.z + pad.z)) <= PAD_SIZE / 2) return id;
+        }
+        return null;
+    }
+
+    const joiners = () => Object.keys(scene.users || {}).filter(uid => pub()[ZONE_KEY_PREFIX + uid] === "join").sort();
+
+    function teleportToLobby() {
+        scene.TeleportTo(new BS.Vector3(LOBBY_POS_RAW.x, LOBBY_POS_RAW.y, LOBBY_POS_RAW.z), 0, true);
+    }
+
+    // Raise the tiles at once (they may still be down from the last game, which made you fall straight
+    // through to the lobby on START), then teleport onto them.
+    function teleportIntoArena() {
+        // Only before the first round: a retry later must not pull up tiles that are dropping.
+        if (dropAnim.tf && gameState.status === "RESETTING" && !gameState.round) {
+            if (dropAnim.raf) { cancelAnimationFrame(dropAnim.raf); dropAnim.raf = 0; }
+            dropAnim.y = 0; dropAnim.to = 0;
+            dropAnim.tf.localPosition = new BS.Vector3(0, 0, 0);
+        }
+        myGame.tries++;
+        myGame.lastTeleport = steadyNow();
+        const rx = (Math.random() * 6) - 3;
+        const rz = (Math.random() * 6) - 3;
+        scene.TeleportTo(new BS.Vector3(rx, GAME_HEIGHT + 2, rz), 0, true);
+    }
+
+    // Save the fall and the run's survival time (shared by the dead zone and the watchdog).
+    function recordFall() {
+        const now = Date.now();
+        captureSurvival();
+        const run = (pendingSurvival && now - pendingSurvival.at < 10000) ? pendingSurvival : null;
+        pendingSurvival = null;
+        updateUserStats(run ? run.time : 0, run ? run.hard : gameModeAtStart, run ? run.grid : gameGridModeAtStart, true);
+    }
+
+    // Tell the host you're out of this game, so it ends when nobody is left on the tiles.
+    function reportOut(why) {
+        if (!gameRunning() || myGame.out || !(gameState.activePlayersList || []).includes(scene.localUser.uid)) return;
+        myGame.out = true;
+        console.log(`DROP GAME: out of game ${gameState.gameId} (${why})`);
+        scene.SetPublicSpaceProps({ [OUT_KEY_PREFIX + scene.localUser.uid]: String(gameState.gameId) });
+    }
+
+    // Runs every update: keeps your pad up to date for the host, retries a teleport that didn't land,
+    // and counts you out if you've left the tiles some way the dead zone didn't catch.
+    function watchLocalPlayer(now) {
+        const uid = scene.localUser && scene.localUser.uid;
+        if (!uid) return;
+        const zone = localPad() === "join" ? "join" : "";
+        if (zone !== lastZoneSent) {
+            lastZoneSent = zone;
+            scene.SetPublicSpaceProps({ [ZONE_KEY_PREFIX + uid]: zone });
+        }
+
+        if (!localPose) return;
+        if (!isInGame()) {
+            // Not playing but on the tiles (the winner after the game, or after a reset): back to the
+            // lobby, so nobody stands in the arena during a game they aren't in.
+            if (poseInArena() && gameState.status !== "WINNER" && now - lastSentBack > 3000) {
+                lastSentBack = now;
+                // Taken off the player list while still on the tiles (e.g. the host's own collider saw
+                // them leave): count it as a fall and keep the run, as the dead zone would have.
+                if (gameRunning() && myGame.joined && !myGame.out) { myGame.out = true; recordFall(); }
+                teleportToLobby();
+            }
+            return;
+        }
+        if (poseInArena()) {
+            myGame.arrived = true;
+            myGame.outsideSince = 0;
+        } else if (myGame.arrived) {
+            if (!myGame.outsideSince) myGame.outsideSince = now;
+            else if (now - myGame.outsideSince > TIMINGS.LEFT_ARENA) {
+                recordFall();
+                reportOut("left the arena");
+                teleportToLobby();
+            }
+        } else if (now - myGame.lastTeleport > 2500) {
+            // Position updates lag a teleport a little; after that, try again, then give up.
+            if (myGame.tries < 3) teleportIntoArena();
+            else { reportOut("never reached the arena"); teleportToLobby(); }
+        }
+    }
+
+    // Host: drop players who are out or have left the space.
+    function pruneActivePlayers() {
+        if (!gameRunning()) return;
+        const p = pub();
+        const gone = (gameState.activePlayersList || []).filter(uid => !scene.users[uid] || p[OUT_KEY_PREFIX + uid] === String(gameState.gameId));
+        if (gone.length) removePlayersFromActive(gone);
+    }
+
+    function updatePadLabels(now) {
+        if (!padLabels.join) return;
+        const n = joiners().length;
+        const who = `${n} player${n === 1 ? "" : "s"} on the pad`;
+        let join = `JOIN\n${who}`;
+        if (gameState.status === "COUNTDOWN") join = `JOIN\nStarting in ${Math.max(0, Math.ceil(msLeft() / 1000))}\n${who}`;
+        else if (gameRunning()) join = `JOIN\nnext game\n${who}`;
+        else join = `JOIN\nHost presses START\n${who}`;
+        if (padLabels.join._t !== join) { padLabels.join._t = join; padLabels.join.text = join; }
     }
 
     function updateButtonVisibility() {
@@ -922,7 +1073,11 @@
         const now = Date.now();
 
         if (gameState.hostStealStartTime > 0 && gameState.hostStealRequesterUid === scene.localUser?.uid) {
-            if (now - gameState.hostStealStartTime >= TIMINGS.HOST_STEAL_DURATION) {
+            // Timed on this device's steady clock from when it asked (or, after a reload, from when it saw the
+            // request), so a clock change or a lost internet time can't end or stretch it.
+            const mine = myStealStart.ts === gameState.hostStealStartTime;
+            const stealAge = mine ? steadyNow() - myStealStart.at : ageOf(gameState.hostStealStartTime);
+            if (stealAge >= TIMINGS.HOST_STEAL_DURATION) {
                 updateState({ currentHostUid: scene.localUser.uid, hostStealStartTime: 0, hostStealRequesterUid: null });
             }
         }
@@ -958,7 +1113,7 @@
             }
         }
 
-        const remaining = Math.max(0, Math.ceil((gameState.endTime - now) / 1000));
+        const remaining = Math.max(0, Math.ceil(msLeft() / 1000));
         let displayStr = "";
         let colorVisible = false;
         let colorVec = new BS.Vector4(1, 1, 1, 1);
@@ -972,6 +1127,7 @@
                 lastTick = remaining;
             }
         } else if (gameState.status === "LOBBY") displayStr = "DROP GAME";
+        else if (gameState.status === "COUNTDOWN") displayStr = `STARTING\n${remaining}`;
         else if (gameState.status === "DROPPED") displayStr = "!!!";
         else if (gameState.status === "WINNER") {
             const winnerUser = scene.users[gameState.winnerUid];
@@ -990,7 +1146,9 @@
             const hostUser = scene.users[gameState.currentHostUid];
             const requester = scene.users[gameState.hostStealRequesterUid];
             if (gameState.hostStealStartTime > 0 && requester) {
-                const remainingHost = Math.max(0, Math.ceil((TIMINGS.HOST_STEAL_DURATION - (now - gameState.hostStealStartTime)) / 1000));
+                // The requester's own deadline (internet time, when both have it), so this shows when it really ends.
+                const stealAge = netTrusted('hostStealStartTime') ? netNow() - gameState.hostStealStartTime : ageOf(gameState.hostStealStartTime);
+                const remainingHost = Math.max(0, Math.ceil((TIMINGS.HOST_STEAL_DURATION - stealAge) / 1000));
                 setHostText(`<color=#ff0000>STEALING HOST: ${remainingHost}s</color>\n(Requested by: ${requester.name})`);
             } else {
                 setHostText(hostUser ? `CURRENT HOST: ${hostUser.name}` : "NO HOST ASSIGNED");
@@ -1000,22 +1158,37 @@
         // Periodically update button visibility to ensure consistency
         updateButtonVisibility();
 
-        if (isHost()) driveHostLogic(now);
+        watchLocalPlayer(steadyNow()); // its timers are all on the steady clock
+        updatePadLabels(now);
+        if (isHost()) { pruneActivePlayers(); driveHostLogic(now); }
     }
 
     function driveHostLogic(now) {
-        if (now < gameState.endTime) return;
+        if (msLeft() > 0) return;
 
         // Prevent update spam by acting as a transaction lock if the host has poor internet
         if (now - lastHostActionTime < 1000) return;
         lastHostActionTime = now;
 
-        if (gameState.status === "SHOWING") updateState({ status: "DROPPED", endTime: now + (TIMINGS.DROPPED * 1000) });
+        if (gameState.status === "COUNTDOWN") {
+            const players = joiners();
+            if (players.length === 0) updateState({ status: "LOBBY", activePlayersList: [] });
+            else updateState({
+                status: "RESETTING",
+                round: 0,
+                endTime: netNow() + TIMINGS.FIRST_ROUND * 1000,
+                activePlayersList: players,
+                initialPlayersCount: players.length,
+                gameId: now,
+                winnerUid: null
+            });
+        }
+        else if (gameState.status === "SHOWING") updateState({ status: "DROPPED", endTime: netNow() + (TIMINGS.DROPPED * 1000) });
         else if (gameState.status === "DROPPED") {
             const nextSeed = gameState.hardMode ? Math.floor(Math.random() * 999999) : gameState.seed;
-            updateState({ status: "RESETTING", seed: nextSeed, endTime: now + (TIMINGS.RESETTING * 1000) });
+            updateState({ status: "RESETTING", seed: nextSeed, endTime: netNow() + (TIMINGS.RESETTING * 1000) });
         } else if (gameState.status === "RESETTING") startNextRound(gameState.round + 1, gameState.seed);
-        else if (gameState.status === "WINNER") updateState({ status: "LOBBY", winnerUid: null });
+        else if (gameState.status === "WINNER") updateState({ status: "LOBBY", round: 0, winnerUid: null, activePlayersList: [] });
     }
 
     function startNextRound(roundNum, seed) {
@@ -1034,18 +1207,162 @@
             ? colorsList[Math.floor(Math.random() * colorsList.length)]
             : Math.floor(Math.random() * COLORS.length);
 
-        updateState({ status: "SHOWING", round: roundNum, seed: seed, targetColorIndex: targetColorIndex, endTime: Date.now() + (duration * 1000) });
+        updateState({ status: "SHOWING", round: roundNum, seed: seed, targetColorIndex: targetColorIndex, endTime: netNow() + (duration * 1000) });
+    }
+
+    // --- Shared internet time ---
+    // Players' clocks can be minutes apart, so times saved in the game (a turn's start, a deadline) can't be
+    // compared with this device's clock directly. When the game loads it asks the internet for the time
+    // (firer.at first, then public time servers) and netNow() is that time, kept running on a steady clock
+    // (performance.now, which changing the device's clock doesn't move). If no source answers, netNow() is
+    // this device's own clock and NET_TIME.synced stays false. A time saved in the game counts as internet
+    // time only if it was saved with a matching internet-time copy beside it; anything else is timed from when this device first saw
+    // it, as before. Every minute the steady clock is checked against the device's clock: if they have
+    // drifted apart (the clock was changed, or the device slept), the time is asked for again, and until it
+    // answers the game falls back to the device's clock. One check is shared by every FireRat game on the page.
+    const NET_TIME = (() => {
+        const w = typeof window !== 'undefined' ? window : {};
+        if (w.__firerNetTime4) return w.__firerNetTime4;
+        const mono = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
+        const clock = { synced: false, source: 'device', base: null, offset: 0, mono };
+        const listeners = new Set();
+        clock.onChange = fn => { listeners.add(fn); };
+        const changed = () => { for (const fn of listeners) { try { fn(); } catch (e) { console.error(e); } } };
+        w.__firerNetTime4 = clock;
+        clock.now = () => clock.synced && clock.base ? clock.base.net + (mono() - clock.base.mono) : Date.now();
+        // Asks one source; returns the internet time at the steady-clock moment the answer arrived (half the
+        // round trip after the server read its clock).
+        const ask = async (url, read) => {
+            const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+            const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+            try {
+                const m0 = mono();
+                const res = await fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const server = await read(res);
+                const m1 = mono();
+                if (!Number.isFinite(server)) throw new Error('no time in the answer');
+                return { net: server + (m1 - m0) / 2, mono: m1, wall: Date.now() };
+            } finally { if (timer) clearTimeout(timer); }
+        };
+        const SOURCES = [
+            // firer.at (GitHub Pages): its Date header, which a game can only read if the site lets other sites
+            // see it (Access-Control-Expose-Headers: Date). It doesn't yet, so this is skipped quickly for now.
+            ['firer.at', 'https://firer.at/', async r => { const d = r.headers.get('date'); return d ? Date.parse(d) + 500 : NaN; }], // whole seconds: +0.5 s on average
+            // Public time servers that any website may ask (no key).
+            ['timeapi.io', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }],
+            ['utctime.app', 'https://utctime.app/api/now', async r => { const j = await r.json(); return Number(j.unix_ms); }],
+            ['timezone.io', 'https://worldtime.timezone.io/api/timezone/Etc/UTC', async r => { const j = await r.json(); return Date.parse(j.utc_datetime); }],
+            ['timeapi.io (again)', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }]
+        ];
+        const calibrate = async () => {
+            if (typeof fetch !== 'function') return false;
+            for (const [name, url, read] of SOURCES) {
+                try {
+                    const base = await ask(url, read);
+                    if (Math.abs(base.net - base.wall) > 30 * 24 * 3600 * 1000) throw new Error('implausible time');
+                    clock.base = base;
+                    clock.offset = base.net - base.wall;
+                    clock.synced = true;
+                    clock.source = name;
+                    console.log(`Internet time from ${name}: this device's clock is ${Math.round(-clock.offset)} ms off`);
+                    return true;
+                } catch (e) { console.warn(`Internet time from ${name} failed:`, e && e.message ? e.message : e); }
+            }
+            console.warn("No internet time: using this device's clock");
+            return false;
+        };
+        let checking = true; // one lookup at a time, the first one included
+        let failures = 0;
+        const lookup = async () => {
+            checking = true;
+            const was = clock.synced;
+            let ok = false;
+            try { ok = await calibrate(); } finally { checking = false; }
+            if (ok) failures = 0;
+            else {
+                clock.synced = false; // the old answer (if any) is dropped only now
+                // Asked again after 1, 2, 4... minutes, at most every 10, by a timer of its own.
+                failures++;
+                setTimeout(() => { if (!checking && !clock.synced) lookup(); }, Math.min(600000, 60000 * 2 ** (failures - 1)));
+            }
+            if (was || clock.synced) changed();
+            return ok;
+        };
+        clock.ready = lookup().then(ok => { if (!ok) changed(); return ok; });
+        // While it has the time, every minute: has the device's clock drifted from the steady clock?
+        setInterval(() => {
+            if (checking || !clock.synced) return;
+            const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
+            if (Math.abs(drift) >= 2000) lookup();
+        }, 60000);
+        return clock;
+    })();
+    // This device's steady clock (ms), for timing things locally: changing the device's clock doesn't move it.
+    const steadyNow = () => NET_TIME.mono();
+    const netNow = () => Math.round(NET_TIME.now());
+
+    // --- Times from other players ---
+    // endTime comes from the host's clock, and players' clocks can be seconds or minutes apart, which in
+    // a reaction game decides who survives. So the time left in a phase is counted on this device's
+    // clock from when it first saw that phase: phaseMs minus the time since then.
+    const firstSeen = new Map();
+    function ageOf(ts) {
+        if (!firstSeen.has(ts)) firstSeen.set(ts, steadyNow());
+        return steadyNow() - firstSeen.get(ts);
+    }
+    // Starts the phase's age the moment this device publishes or receives it (not when something next
+    // asks how long is left), so a paused update loop doesn't restart an expired countdown.
+    function notePhase() {
+        if (typeof gameState.phaseMs === 'number') ageOf(gameState.phaseId || gameState.endTime);
+    }
+    // True when a saved time (endTime, hostStealStartTime) was saved as internet time, which its copy under
+    // the same name plus "Net" says, and this device has it too: then everyone times a phase to the same
+    // moment the host does (its endTime), whenever the state reached them.
+    function netTrusted(key = 'endTime') {
+        const t = gameState[key];
+        return NET_TIME.synced && typeof t === 'number' && t > 0 && gameState[key + 'Net'] === t;
+    }
+    let myStealStart = { ts: 0, at: 0 }; // the host steal this device asked for
+    function msLeft() {
+        if (netTrusted() && typeof gameState.endTime === 'number') return gameState.endTime - netNow();
+        if (typeof gameState.phaseMs !== 'number') return gameState.endTime - Date.now(); // saved by an older version
+        return gameState.phaseMs - ageOf(gameState.phaseId || gameState.endTime); // phaseId: new for every phase
     }
 
     function updateState(patch) {
+        // Every phase end also goes out as a length (phaseMs), so other players can time it on their
+        // own clocks (see msLeft).
+        if (patch.endTime !== undefined) {
+            patch.phaseMs = Math.max(0, patch.endTime - netNow());
+            // Its own id, so two phases with the same endTime are timed apart, and other updates (which
+            // keep the id) don't restart the timer.
+            patch.phaseId = Math.random().toString(36).slice(2, 10);
+        }
+        // A copy of each time it sets, when that is internet time (see netTrusted).
+        for (const key of ['endTime', 'hostStealStartTime']) {
+            if (patch[key] !== undefined) patch[key + 'Net'] = NET_TIME.synced && patch[key] > 0 ? patch[key] : null;
+        }
         Object.assign(gameState, patch);
+        notePhase();
         scene.SetPublicSpaceProps({ [STATE_KEY]: JSON.stringify(gameState) });
         updateButtonVisibility();
     }
 
     function removePlayerFromActive(uid) {
-        if (!gameState.activePlayersList || !gameState.activePlayersList.includes(uid)) return;
-        const newList = gameState.activePlayersList.filter(id => id !== uid);
+        removePlayersFromActive([uid]);
+    }
+
+    function removePlayersFromActive(uids) {
+        // Also drop anyone already known to be out (an out report seen, or gone from the space), so a
+        // winner is only declared from the players really left.
+        if (gameRunning()) {
+            const p = pub();
+            const out = (gameState.activePlayersList || []).filter(uid => !scene.users[uid] || p[OUT_KEY_PREFIX + uid] === String(gameState.gameId));
+            uids = [...new Set([...uids, ...out])];
+        }
+        if (!gameState.activePlayersList || !uids.some(uid => gameState.activePlayersList.includes(uid))) return;
+        const newList = gameState.activePlayersList.filter(id => !uids.includes(id));
         
         let patch = { activePlayersList: newList };
 
@@ -1053,9 +1370,10 @@
             if (newList.length === 1 && gameState.initialPlayersCount > 1) {
                 patch.status = "WINNER";
                 patch.winnerUid = newList[0];
-                patch.endTime = Date.now() + 5000;
+                patch.endTime = netNow() + 5000;
             } else if (newList.length === 0) {
                 patch.status = "LOBBY";
+                patch.round = 0;
             }
         }
         updateState(patch);
@@ -1077,23 +1395,8 @@
             side: BS.MaterialSide.Front
         }));
         const outerTransform = await outerSphere.AddComponent(new BS.Transform());
-        // --- Inner Sphere (Transparent Overlay) ---
-        const innerSphere = await new BS.GameObject({ name: "InnerSky", parent: skyboxRoot}).Async();
-        // Slightly smaller radius to avoid Z-fighting
-        await innerSphere.AddComponent(new BS.BanterSphere({ radius: 290}));
-        await innerSphere.AddComponent(new BS.BanterInvertedMesh());
-        await innerSphere.AddComponent(new BS.BanterMaterial({
-            // Use a transparent unlit shader. "Sprites/Default" or "Unlit/Transparent" usually work well in Unity/Banter.
-            shaderName: "Unlit/Transparent", 
-            texture: "https://drop.firer.at/Assets/StarField_4K.png",
-            color: new BS.Vector4(1, 1, 1, 0.8), // Slight tint/transparency
-            side: BS.MaterialSide.Front
-        }));
-        const innerTransform = await innerSphere.AddComponent(new BS.Transform());
         // --- The Animation Loop ---
         let outerRotY = 0;
-        let innerRotX = 0;
-        let innerRotY = 0;
         
         let lastSkyTime = performance.now();
         function animate() {
@@ -1102,18 +1405,12 @@
             if (nowMs - lastSkyTime < 50) return;
             const frames = (nowMs - lastSkyTime) / (1000 / 90);   // same speed as before at 90 fps
             lastSkyTime = nowMs;
-            // Different rotation speeds and axes create the shifting effect
             outerRotY += 0.001 * frames;
-            innerRotX += 0.0005 * frames;
-            innerRotY -= 0.0015 * frames;
             
             // Wrap angles to prevent floating point imprecision over hours
             if (outerRotY >= 360) outerRotY -= 360;
-            if (innerRotX >= 360) innerRotX -= 360;
-            if (innerRotY <= -360) innerRotY += 360;
             // Apply rotations
             outerTransform.localEulerAngles = new BS.Vector3(0, outerRotY, 0);
-            innerTransform.localEulerAngles = new BS.Vector3(innerRotX, innerRotY, 0);
         }
         // Start the loop
         animate();
