@@ -70,9 +70,6 @@
     let pendingSurvival = null;
     let dropAnim = { stand: null, group: null, tf: null, y: 0, to: 0, from: 0, start: 0, dur: 0, gravity: false, raf: 0, busy: false };
     let lastHostActionTime = 0;
-    let lastHostState = null;
-    let lastHostUid = null;
-    let visibilityInitialized = false;
     let lastSentBack = 0;
     let localPose = null;        // { x, y, z } from pose-update
     let lastZoneSent;            // what we last wrote to ZONE_KEY_PREFIX + uid
@@ -99,6 +96,7 @@
         sizeFilterBtn: null,
         hostOnlyButtons: [],
         tabs: {},
+        hostParent: null, // what the host controls are built on
         hostControlsObj: null,
         hostRoot: null
     };
@@ -337,6 +335,25 @@
         addInfoButton({ panel, root, anchor: rulesObj, panelPixels: [630, 540], mount: { parent, position: [-12, 3.0, 0], parentScale: 1 } });
     }
 
+    async function createUIButton(panelRef, rootRef, text, color, isHostOnly, handler) {
+        const btn = panelRef.CreateButton(rootRef);
+        await btn.Async();
+        btn.text = text;
+        btn.SetStyles({ 
+            height: '60px', fontSize: '18px', backgroundColor: color, color: '#ffffff',
+            marginRight: '10px', paddingTop: '0px', paddingRight: '15px', paddingBottom: '0px', paddingLeft: '15px'
+        });
+        btn.OnClick(() => {
+            btn.SetStyles({ backgroundColor: '#555555' });
+            setTimeout(() => btn.SetStyles({ backgroundColor: color }), 150);
+            handler();
+        });
+        if (isHostOnly) {
+            uiElements.hostOnlyButtons.push(btn);
+        }
+        return btn;
+    }
+
     async function buildControlsUI(parent) {
         const userControlsObj = await new BS.GameObject({ 
             name: "UserControlsUI", 
@@ -352,25 +369,6 @@
             width: '100%', height: '100%', backgroundColor: '#1a1c29', display: 'flex', flexDirection: 'row',
             alignItems: 'center', justifyContent: 'center', padding: '20px', borderRadius: '10px'
         });
-
-        const createUIButton = async (panelRef, rootRef, text, color, isHostOnly, handler) => {
-            const btn = panelRef.CreateButton(rootRef);
-            await btn.Async();
-            btn.text = text;
-            btn.SetStyles({ 
-                height: '60px', fontSize: '18px', backgroundColor: color, color: '#ffffff',
-                marginRight: '10px', paddingTop: '0px', paddingRight: '15px', paddingBottom: '0px', paddingLeft: '15px'
-            });
-            btn.OnClick(() => {
-                btn.SetStyles({ backgroundColor: '#555555' });
-                setTimeout(() => btn.SetStyles({ backgroundColor: color }), 150);
-                handler();
-            });
-            if (isHostOnly) {
-                uiElements.hostOnlyButtons.push(btn);
-            }
-            return btn;
-        };
 
         await createUIButton(userPanel, userRoot, "CLAIM HOST", '#e69900', false, () => {
             const hostPresent = gameState.currentHostUid && scene.users[gameState.currentHostUid];
@@ -391,22 +389,75 @@
             uiElements.muteBtn.text = isMuted ? "MUTED\nTrue" : "MUTED\nFalse";
         });
 
+        uiElements.hostParent = parent;
+        await updateHostPanel();
+    }
+
+    // The host controls exist only for the host: they are built when the player becomes host and
+    // deleted when they stop being it. (Not hidden by shrinking them to nothing: the SDK drops a
+    // panel whose scale is 0, so whoever became host later had no controls.)
+    let hostPanelBusy = false;
+    let hostPanelRetryAt = 0;
+    async function updateHostPanel() {
+        if (!uiElements.hostParent || hostPanelBusy || isHost() === !!uiElements.hostControlsObj || steadyNow() < hostPanelRetryAt) return;
+        hostPanelBusy = true;
+        try {
+            if (isHost()) await buildHostPanel();
+            else await deleteHostPanel();
+        } catch (e) {
+            console.warn("DROP GAME: could not build or delete the host controls", e);
+            hostPanelRetryAt = steadyNow() + 5000;
+            await deleteHostPanel().catch(() => { });
+        } finally {
+            hostPanelBusy = false;
+        }
+    }
+    async function deleteHostPanel() {
+        const { hostControlsObj: obj, hostRoot: root } = uiElements;
+        for (const k of ["hostControlsObj", "hostRoot", "hardModeBtn", "boardSizeBtn", "timerBtn"]) uiElements[k] = null;
+        uiElements.hostOnlyButtons = [];
+        // The elements first: deleting only the object would leave them in the page's list.
+        if (root) root.Destroy();
+        await new Promise(r => setTimeout(r, 60));
+        if (obj) obj.Destroy();
+    }
+
+    // What the host's buttons say: the settings of the game as it is now.
+    function updateHostButtons() {
+        if (uiElements.boardSizeBtn) {
+            const isLobby = gameState.status === 'LOBBY';
+            const sizeStr = gameState.gridMode === 'small' ? '12x12' : '8x8';
+            uiElements.boardSizeBtn.text = isLobby ? `TILE SIZE\n${sizeStr}` : `TILE SIZE\n${sizeStr}\n<size=10>(LOBBY ONLY)</size>`;
+            uiElements.boardSizeBtn.SetStyles({
+                backgroundColor: isLobby ? '#1180cc' : '#444444'
+            });
+        }
+
+        if (uiElements.hardModeBtn) {
+            uiElements.hardModeBtn.text = `HARD MODE\n${gameState.hardMode ? "ON" : "OFF"}`;
+        }
+
+        if (uiElements.timerBtn) {
+            uiElements.timerBtn.text = `INITIAL TIMER\n${gameState.initialCountdown}S`;
+        }
+    }
+
+    async function buildHostPanel() {
         const hostControlsObj = await new BS.GameObject({ 
             name: "HostControlsUI", 
-            parent: parent, 
+            parent: uiElements.hostParent, 
             localPosition: new BS.Vector3(0, 2.1, 3), 
             localEulerAngles: new BS.Vector3(0, 0, 0) 
         }).Async();
         uiElements.hostControlsObj = hostControlsObj;
 
         const hostPanel = await hostControlsObj.AddComponent(new BS.BanterUI(new BS.Vector2(750, 90), false));
-        const hostRoot = hostPanel.CreateVisualElement();
+        const hostRoot = uiElements.hostRoot = hostPanel.CreateVisualElement();
         await hostRoot.Async();
         hostRoot.SetStyles({
             width: '100%', height: '100%', backgroundColor: '#1a1c29', display: 'flex', flexDirection: 'row',
             alignItems: 'center', justifyContent: 'center', padding: '20px', borderRadius: '10px'
         });
-        uiElements.hostRoot = hostRoot;
 
         uiElements.hardModeBtn = await createUIButton(hostPanel, hostRoot, "HARD MODE", '#cc1111', true, () => {
             if (!isHost()) return;
@@ -439,6 +490,7 @@
             if (!isHost()) return;
             updateState({ status: "LOBBY", round: 0, winnerUid: null, activePlayersList: [] });
         });
+        updateHostButtons();
     }
 
     async function buildLeaderboardUI(parent) {
@@ -725,24 +777,8 @@
             }
         }
 
-        if (uiElements.boardSizeBtn) {
-            const isLobby = gameState.status === 'LOBBY';
-            const sizeStr = gameState.gridMode === 'small' ? '12x12' : '8x8';
-            uiElements.boardSizeBtn.text = isLobby ? `TILE SIZE\n${sizeStr}` : `TILE SIZE\n${sizeStr}\n<size=10>(LOBBY ONLY)</size>`;
-            uiElements.boardSizeBtn.SetStyles({
-                backgroundColor: isLobby ? '#1180cc' : '#444444'
-            });
-        }
-
-        if (uiElements.hardModeBtn) {
-            uiElements.hardModeBtn.text = `HARD MODE\n${gameState.hardMode ? "ON" : "OFF"}`;
-        }
-
-        if (uiElements.timerBtn) {
-            uiElements.timerBtn.text = `INITIAL TIMER\n${gameState.initialCountdown}S`;
-        }
-
-        updateButtonVisibility();
+        updateHostButtons();
+        updateHostPanel();
 
         if (gameState.gameId && gameState.gameId !== lastProcessedGameId) {
             lastProcessedGameId = gameState.gameId;
@@ -871,42 +907,6 @@
         else if (gameRunning()) join = `JOIN\nnext game\n${who}`;
         else join = `JOIN\nHost presses START\n${who}`;
         if (padLabels.join._t !== join) { padLabels.join._t = join; padLabels.join.text = join; }
-    }
-
-    function updateButtonVisibility() {
-        const userIsHost = isHost();
-        const currentHostUid = gameState.currentHostUid;
-        
-        const hasControls = !!uiElements.hostControlsObj;
-        const hasRoot = !!uiElements.hostRoot;
-
-        if (visibilityInitialized && userIsHost === lastHostState && currentHostUid === lastHostUid) return;
-        
-        if (hasControls && hasRoot) {
-            visibilityInitialized = true;
-        }
-
-        console.log(`DROP GAME: Host change detected. UserIsHost: ${userIsHost}, HostUid: ${currentHostUid}, HasControls: ${hasControls}, HasRoot: ${hasRoot}`);
-        lastHostState = userIsHost;
-        lastHostUid = currentHostUid;
-
-        if (uiElements.hostControlsObj) {
-            const trans = uiElements.hostControlsObj.GetComponent(BS.CT.Transform);
-            if (trans) {
-                // Moving and scaling is often more reliable than SetActive for world-aligned Screen UIs
-                if (userIsHost) {
-                    trans.localPosition = new BS.Vector3(0, 2.1, 3);
-                    trans.localScale = new BS.Vector3(1, 1, 1);
-                } else {
-                    trans.localPosition = new BS.Vector3(0, -100, 0);
-                    trans.localScale = new BS.Vector3(0, 0, 0);
-                }
-            }
-        }
-        
-        if (uiElements.hostRoot) {
-            uiElements.hostRoot.SetStyles({ display: userIsHost ? 'flex' : 'none' });
-        }
     }
 
     // --- Tile drop / rise animation (moves only the drop group) ---
@@ -1155,8 +1155,8 @@
             }
         }
 
-        // Periodically update button visibility to ensure consistency
-        updateButtonVisibility();
+        // The host may have changed
+        updateHostPanel();
 
         watchLocalPlayer(steadyNow()); // its timers are all on the steady clock
         updatePadLabels(now);
@@ -1346,7 +1346,7 @@
         Object.assign(gameState, patch);
         notePhase();
         scene.SetPublicSpaceProps({ [STATE_KEY]: JSON.stringify(gameState) });
-        updateButtonVisibility();
+        updateHostPanel();
     }
 
     function removePlayerFromActive(uid) {
