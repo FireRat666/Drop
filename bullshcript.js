@@ -747,7 +747,11 @@
     async function sync() {
         const raw = scene.spaceState.public[STATE_KEY];
         if (!raw) return;
-        gameState = JSON.parse(raw);
+        // (a saved state that isn't a game state is ignored: the game carries on with the last good one)
+        let parsed = null;
+        try { parsed = JSON.parse(raw); } catch (e) { console.warn("Drop: saved state didn't parse", e); }
+        if (!parsed || typeof parsed !== 'object') return;
+        gameState = parsed;
         notePhase();
         updateVisuals();
 
