@@ -8,6 +8,7 @@
     let TILE_SIZE = 3;
     const GAME_HEIGHT = 10;
     const LOBBY_POS_RAW = { x: 0, y: 10.1, z: -40 };
+    const LOBBY_SPAWN_Y = LOBBY_POS_RAW.y + 0.25; // the floor's top is 20 cm above LOBBY_POS_RAW
     const ZONE_KEY_PREFIX = "drop_zone:";  // "join" while that player stands on the JOIN pad
     const OUT_KEY_PREFIX = "drop_out:";    // the gameId of the game that player dropped out of
     // Pad on the lobby floor (x, z from the lobby centre). Stand on JOIN to be in the next
@@ -75,7 +76,14 @@
     let lastZoneSent;            // what we last wrote to ZONE_KEY_PREFIX + uid
     const padLabels = {};        // join -> BanterText
     // This player's part in the current game
-    let myGame = { id: 0, joined: false, arrived: false, outsideSince: 0, tries: 0, lastTeleport: 0, out: false };
+    let myGame = { id: 0, joined: false, arrived: false, outsideSince: 0, tries: 0, lastTeleport: 0, out: false, fell: false };
+
+    // The room's saved game reaches the page a moment after it loads. Until it has, nothing may be
+    // written: a CLAIM HOST click in that time used to replace a running game with an empty lobby.
+    let started = false;         // the first sync has run
+    let stateSeen = false;       // the room's saved values have arrived
+    let startedAt = 0;           // (an empty room may send nothing, so don't wait forever)
+    const canAct = () => started && (stateSeen || !!pub()[STATE_KEY] || steadyNow() - startedAt > 5000);
 
     // UI State
     let uiState = {
@@ -128,12 +136,19 @@
         return gameState.currentHostUid === scene.localUser.uid;
     };
 
+    const cleanName = (n) => String(n || "Someone").replace(/<[^>]*>/g, '');
+
     // --- Initialization ---
     async function init() {
         if (scene) return;
         scene = BS.BanterScene.GetInstance();
 
         console.log("DROP GAME: BS Ready. Building Environment...");
+        scene.On("space-state-changed", (e) => {
+            // The whole room at once, not one value (which could be the echo of something we wrote).
+            const c = (e && e.detail && e.detail.changes) || [];
+            if (!c.length || c[0].isPublic === undefined) stateSeen = true;
+        });
 
         const settings = new BS.SceneSettings();
         settings.EnableTeleport = false;
@@ -143,7 +158,7 @@
         settings.RefreshRate = 90;
         settings.EnableHandHold = false;
         settings.ClippingPlane = new BS.Vector2(0.05, 500);
-        settings.SpawnPoint = new BS.Vector4(LOBBY_POS_RAW.x, LOBBY_POS_RAW.y, LOBBY_POS_RAW.z, 0);
+        settings.SpawnPoint = new BS.Vector4(LOBBY_POS_RAW.x, LOBBY_SPAWN_Y, LOBBY_POS_RAW.z, 0);
         settings.PhysicsSettingsLocked = true;
         settings.SettingsLocked = true;
         scene.SetSettings(settings);
@@ -165,7 +180,7 @@
         }
         console.log("DROP GAME: Unity Loaded!");
 
-        scene.TeleportTo(new BS.Vector3(LOBBY_POS_RAW.x, LOBBY_POS_RAW.y, LOBBY_POS_RAW.z), 0, true);
+        teleportToLobby();
         setupNetworking();
         setInterval(update, 100);
         console.log("DROP GAME: Init Complete");
@@ -202,6 +217,11 @@
         arenaTracker.On("trigger-enter", (e) => {
             if (e.detail.user && e.detail.user.isLocal) {
                 isLocalInArena = true;
+                // Back after stepping over the edge: the same run goes on.
+                if (gameStartTime === 0 && pendingSurvival && pendingSurvival.game === gameState.gameId && isInGame()) {
+                    gameStartTime = pendingSurvival.start;
+                    pendingSurvival = null;
+                }
             }
         });
         arenaTracker.On("trigger-exit", (e) => {
@@ -214,22 +234,24 @@
             // Removing them here could end the game before that, and the fall and time were lost.
         });
 
-        // Death Zone
+        // Death Zone (big enough to be under the whole lobby as well)
         const deadZone = await new BS.GameObject({ name: "DeadZone", localPosition: new BS.Vector3(0, GAME_HEIGHT - 3, 0) }).Async();
-        await deadZone.AddComponent(new BS.BoxCollider({ isTrigger: true, size: new BS.Vector3(100, 2, 100) }));
+        await deadZone.AddComponent(new BS.BoxCollider({ isTrigger: true, size: new BS.Vector3(160, 2, 160) }));
         await deadZone.AddComponent(new BS.BanterColliderEvents());
         deadZone.On("trigger-enter", (e) => {
             if (e.detail.user && e.detail.user.isLocal) {
                 const now = Date.now();
                 if (now - lastFallTime > 1000) {
                     lastFallTime = now;
-                    recordFall();
+                    // (falling off the lobby isn't a fall in the game)
+                    if (myGame.joined && (gameRunning() || gameState.status === "WINNER")) recordFall();
                     reportOut("fell");
                     teleportToLobby();
                 }
-            }
-            if (isHost() && e.detail.user) {
-                removePlayerFromActive(e.detail.user.uid);
+            } else if (e.detail.user && isHost() && gameRunning()) {
+                // Their own page reports the fall (reportOut). This is only for one that doesn't.
+                const uid = e.detail.user.uid, game = gameState.gameId;
+                setTimeout(() => { if (isHost() && gameRunning() && gameState.gameId === game) removePlayerFromActive(uid); }, 3000);
             }
         });
 
@@ -324,7 +346,7 @@
 
         const body = panel.CreateLabel(undefined, root);
         await body.Async();
-        body.text = "1. Stand on the green JOIN pad to play. Everywhere else you just watch.\n   The Host clicks START GAME, then everyone on the pad after 5 seconds is teleported in.\n2. Look at the displays for the TARGET COLOR.\n3. Stand on a matching tile before time runs out.\n4. All other tiles will drop!\n5. Survive as long as you can.\n6. Timer get's shorter each round.\n\nHOST CONTROLS:\n- Claim Host: Take control of game settings. Anyone can claim.\n- Tile Size: Switch between an 8x8 or 12x12 grid (lobby only).\n- Initial Timer: Set the first round's duration (10s, 7s, or 5s).\n- Hard Mode: Randomizes the board colors every round!\n- Reset: End the current game and return to the lobby.";
+        body.text = "1. Stand on the green JOIN pad to play. Everywhere else you just watch.\n   The Host clicks START GAME, then everyone on the pad after 5 seconds is teleported in.\n2. Look at the displays for the TARGET COLOR.\n3. Stand on a matching tile before time runs out.\n4. All other tiles will drop!\n5. Survive as long as you can.\n6. Timer get's shorter each round.\n\nHOST CONTROLS:\n- Claim Host: Take control of game settings. Anyone can claim.\n- Tile Size: Switch between an 8x8 or 12x12 grid (lobby only).\n- Initial Timer: Set the first round's duration (10s, 7s, or 5s; not during a game).\n- Hard Mode: Randomizes the board colors every round! (not during a game)\n- Reset: End the current game and return to the lobby.";
         body.SetStyles({
             fontSize: '18px',
             textAlign: 'center',
@@ -343,9 +365,10 @@
             height: '60px', fontSize: '18px', backgroundColor: color, color: '#ffffff',
             marginRight: '10px', paddingTop: '0px', paddingRight: '15px', paddingBottom: '0px', paddingLeft: '15px'
         });
+        btn._baseColor = color; // what it goes back to after a click
         btn.OnClick(() => {
             btn.SetStyles({ backgroundColor: '#555555' });
-            setTimeout(() => btn.SetStyles({ backgroundColor: color }), 150);
+            setTimeout(() => btn.SetStyles({ backgroundColor: btn._baseColor }), 150);
             handler();
         });
         if (isHostOnly) {
@@ -371,12 +394,14 @@
         });
 
         await createUIButton(userPanel, userRoot, "CLAIM HOST", '#e69900', false, () => {
+            if (!canAct()) return;
             const hostPresent = gameState.currentHostUid && scene.users[gameState.currentHostUid];
-            const now = Date.now();
             if (!hostPresent) {
                 updateState({ currentHostUid: scene.localUser.uid, hostStealStartTime: 0, hostStealRequesterUid: null });
             } else if (gameState.currentHostUid === scene.localUser.uid) {
                 updateState({ hostStealStartTime: 0, hostStealRequesterUid: null });
+            } else if (gameState.hostStealStartTime > 0 && gameState.hostStealRequesterUid === scene.localUser.uid) {
+                // Already asked: a second click doesn't start the wait again.
             } else {
                 const t = netNow();
                 myStealStart = { ts: t, at: steadyNow() };
@@ -399,7 +424,7 @@
     let hostPanelBusy = false;
     let hostPanelRetryAt = 0;
     async function updateHostPanel() {
-        if (!uiElements.hostParent || hostPanelBusy || isHost() === !!uiElements.hostControlsObj || steadyNow() < hostPanelRetryAt) return;
+        if (!uiElements.hostParent || hostPanelBusy || (isHost() && canAct()) === !!uiElements.hostControlsObj || steadyNow() < hostPanelRetryAt) return;
         hostPanelBusy = true;
         try {
             if (isHost()) await buildHostPanel();
@@ -428,17 +453,22 @@
             const isLobby = gameState.status === 'LOBBY';
             const sizeStr = gameState.gridMode === 'small' ? '12x12' : '8x8';
             uiElements.boardSizeBtn.text = isLobby ? `TILE SIZE\n${sizeStr}` : `TILE SIZE\n${sizeStr}\n<size=10>(LOBBY ONLY)</size>`;
-            uiElements.boardSizeBtn.SetStyles({
-                backgroundColor: isLobby ? '#1180cc' : '#444444'
-            });
+            uiElements.boardSizeBtn._baseColor = isLobby ? '#1180cc' : '#444444';
+            uiElements.boardSizeBtn.SetStyles({ backgroundColor: uiElements.boardSizeBtn._baseColor });
         }
 
+        // Not during a game: a run started in normal mode could be turned into a hard mode record.
+        const notNow = gameRunning() ? "\n<size=10>(NOT DURING A GAME)</size>" : "";
         if (uiElements.hardModeBtn) {
-            uiElements.hardModeBtn.text = `HARD MODE\n${gameState.hardMode ? "ON" : "OFF"}`;
+            uiElements.hardModeBtn.text = `HARD MODE\n${gameState.hardMode ? "ON" : "OFF"}${notNow}`;
+            uiElements.hardModeBtn._baseColor = notNow ? '#444444' : '#cc1111';
+            uiElements.hardModeBtn.SetStyles({ backgroundColor: uiElements.hardModeBtn._baseColor });
         }
 
         if (uiElements.timerBtn) {
-            uiElements.timerBtn.text = `INITIAL TIMER\n${gameState.initialCountdown}S`;
+            uiElements.timerBtn.text = `INITIAL TIMER\n${gameState.initialCountdown}S${notNow}`;
+            uiElements.timerBtn._baseColor = notNow ? '#444444' : '#1a801a';
+            uiElements.timerBtn.SetStyles({ backgroundColor: uiElements.timerBtn._baseColor });
         }
     }
 
@@ -460,7 +490,7 @@
         });
 
         uiElements.hardModeBtn = await createUIButton(hostPanel, hostRoot, "HARD MODE", '#cc1111', true, () => {
-            if (!isHost()) return;
+            if (!isHost() || gameRunning()) return;
             updateState({ hardMode: !gameState.hardMode });
         });
 
@@ -470,7 +500,7 @@
         });
 
         uiElements.timerBtn = await createUIButton(hostPanel, hostRoot, "INITIAL TIMER\n7S", '#1a801a', true, () => {
-            if (!isHost()) return;
+            if (!isHost() || gameRunning()) return;
             let next = 10;
             if (gameState.initialCountdown === 10) next = 7;
             else if (gameState.initialCountdown === 7) next = 5;
@@ -658,6 +688,11 @@
         if (environmentElements.gridRoot) {
             environmentElements.gridRoot.Destroy();
         }
+        // Nothing may move the old groups, or draw on tiles that aren't all there yet.
+        if (dropAnim.raf) cancelAnimationFrame(dropAnim.raf);
+        Object.assign(dropAnim, { stand: null, group: null, tf: null, y: 0, to: 0, raf: 0, key: null });
+        tiles = [];
+        const built = [];
         const gridRoot = await new BS.GameObject({ name: "GridRoot", localPosition: new BS.Vector3(0, GAME_HEIGHT, 0) }).Async();
         environmentElements.gridRoot = gridRoot;
 
@@ -668,8 +703,7 @@
         // on kinematic bodies, and that is what made each drop/reset hitch.
         const standGroup = await new BS.GameObject({ name: "StandGroup", parent: gridRoot, localPosition: new BS.Vector3(0, 0, 0) }).Async();
         const dropGroup = await new BS.GameObject({ name: "DropGroup", parent: gridRoot, localPosition: new BS.Vector3(0, 0, 0) }).Async();
-        if (dropAnim.raf) cancelAnimationFrame(dropAnim.raf);
-        Object.assign(dropAnim, { stand: standGroup, group: dropGroup, tf: await dropGroup.GetComponent(BS.CT.Transform), y: 0, to: 0, raf: 0, busy: false });
+        const dropTransform = await dropGroup.GetComponent(BS.CT.Transform);
 
         const offset = (GRID_SIZE * TILE_SIZE) / 2 - (TILE_SIZE / 2);
         const tilePromises = [];
@@ -684,13 +718,50 @@
                     await tile.AddComponent(new BS.BanterBox({ width: TILE_SIZE - 0.1, height: 0.4, depth: TILE_SIZE - 0.1 }));
                     await tile.AddComponent(new BS.BoxCollider({ size: new BS.Vector3(TILE_SIZE - 0.1, 0.4, TILE_SIZE - 0.1) }));
                     const mat = await tile.AddComponent(new BS.BanterMaterial("Standard", "", new BS.Vector4(1, 1, 1, 1), BS.MaterialSide.Front, false, `Tile_${lx}_${lz}`));
-                    tiles.push({ obj: tile, mat: mat, x: lx, z: lz, colorIdx: -1, inDropGroup: false });
+                    built.push({ obj: tile, mat: mat, x: lx, z: lz, colorIdx: -1, inDropGroup: false });
                 })(x, z));
             }
         }
         await Promise.all(tilePromises);
         // Keep tiles in grid order so seeded colours match on every client.
-        tiles.sort((a, b) => (a.x - b.x) || (a.z - b.z));
+        built.sort((a, b) => (a.x - b.x) || (a.z - b.z));
+        Object.assign(dropAnim, { stand: standGroup, group: dropGroup, tf: dropTransform });
+        tiles = built;
+    }
+
+    // Rebuilds the tiles when the host changes their size. One rebuild at a time: two at once (a quick
+    // second click, or a change while still building) used to leave the tiles of both on the board.
+    let gridBuild = null;
+    function updateGrid() {
+        if (gridBuild || !gameState.gridMode || gameState.gridMode === currentGridMode) return;
+        gridBuild = (async () => {
+            while (gameState.gridMode && gameState.gridMode !== currentGridMode) {
+                currentGridMode = gameState.gridMode;
+                if (currentGridMode === 'small') {
+                    GRID_SIZE = 12;
+                    TILE_SIZE = 2;
+                } else {
+                    GRID_SIZE = 8;
+                    TILE_SIZE = 3;
+                }
+
+                tiles.forEach(t => t.obj.Destroy());
+                await buildGrid();
+
+                const newSize = GRID_SIZE * TILE_SIZE;
+                if (environmentElements.arenaTracker) {
+                    const col = await environmentElements.arenaTracker.GetComponent(BS.CT.BoxCollider);
+                    if (col) col.size = new BS.Vector3(newSize, 5, newSize);
+                }
+                if (environmentElements.landingCollider) {
+                    const col = await environmentElements.landingCollider.GetComponent(BS.CT.BoxCollider);
+                    if (col) col.size = new BS.Vector3(newSize, 0.5, newSize);
+                }
+            }
+        })().catch(e => console.warn("DROP GAME: could not rebuild the tiles", e)).then(() => {
+            gridBuild = null;
+            updateVisuals();
+        });
     }
 
     async function setupUI() {
@@ -727,6 +798,13 @@
             updateScoreboard();
         });
         scene.On("user-left", (e) => {
+            // Someone who left while on the JOIN pad isn't on it any more. Without this they were put in
+            // the next game if they came back. (The player list is updated just after this event.)
+            const left = e.detail.uid;
+            setTimeout(() => {
+                if (!scene.users[left] && isHost() && canAct() && pub()[ZONE_KEY_PREFIX + left]) scene.SetPublicSpaceProps({ [ZONE_KEY_PREFIX + left]: "" });
+            }, 200);
+            if (!canAct()) return;
             if (e.detail.uid === gameState.currentHostUid) {
                 const uids = Object.keys(scene.users).filter(id => id !== e.detail.uid).sort();
                 if (uids.length > 0 && uids[0] === scene.localUser.uid) {
@@ -741,10 +819,12 @@
             }
         });
         sync();
+        started = true;
+        startedAt = steadyNow();
         updateScoreboard();
     }
 
-    async function sync() {
+    function sync() {
         const raw = scene.spaceState.public[STATE_KEY];
         if (!raw) return;
         // (a saved state that isn't a game state is ignored: the game carries on with the last good one)
@@ -755,47 +835,24 @@
         notePhase();
         updateVisuals();
 
-        if (gameState.gridMode && gameState.gridMode !== currentGridMode) {
-            currentGridMode = gameState.gridMode;
-            if (currentGridMode === 'small') {
-                GRID_SIZE = 12;
-                TILE_SIZE = 2;
-            } else {
-                GRID_SIZE = 8;
-                TILE_SIZE = 3;
-            }
-
-            tiles.forEach(t => t.obj.Destroy());
-            tiles = [];
-            await buildGrid();
-            updateVisuals();
-
-            const newSize = GRID_SIZE * TILE_SIZE;
-            if (environmentElements.arenaTracker) {
-                const col = await environmentElements.arenaTracker.GetComponent(BS.CT.BoxCollider);
-                if (col) col.size = new BS.Vector3(newSize, 5, newSize);
-            }
-            if (environmentElements.landingCollider) {
-                const col = await environmentElements.landingCollider.GetComponent(BS.CT.BoxCollider);
-                if (col) col.size = new BS.Vector3(newSize, 0.5, newSize);
-            }
-        }
-
+        updateGrid();
         updateHostButtons();
         updateHostPanel();
 
         if (gameState.gameId && gameState.gameId !== lastProcessedGameId) {
             lastProcessedGameId = gameState.gameId;
-            myGame = { id: gameState.gameId, joined: false, arrived: false, outsideSince: 0, tries: 0, lastTeleport: 0, out: false };
+            myGame = { id: gameState.gameId, joined: false, arrived: false, outsideSince: 0, tries: 0, lastTeleport: 0, out: false, fell: false };
+            pendingSurvival = null;
             myGame.joined = isInGame();
-            if (myGame.joined) teleportIntoArena();
+            // (while the tiles are being rebuilt, watchLocalPlayer does it once they are there)
+            if (myGame.joined && !gridBuild) teleportIntoArena();
         }
     }
 
     // --- Joining, teleporting and dropping out ---
     const pub = () => (scene.spaceState && scene.spaceState.public) || {};
     const gameRunning = () => ["RESETTING", "SHOWING", "DROPPED"].includes(gameState.status) && !!gameState.gameId;
-    const isInGame = () => gameRunning() && (gameState.activePlayersList || []).includes(scene.localUser.uid) && !myGame.out;
+    const isInGame = () => gameRunning() && myGame.id === gameState.gameId && (gameState.activePlayersList || []).includes(scene.localUser.uid) && !myGame.out;
 
     function poseInArena() {
         const p = localPose;
@@ -817,7 +874,7 @@
     const joiners = () => Object.keys(scene.users || {}).filter(uid => pub()[ZONE_KEY_PREFIX + uid] === "join").sort();
 
     function teleportToLobby() {
-        scene.TeleportTo(new BS.Vector3(LOBBY_POS_RAW.x, LOBBY_POS_RAW.y, LOBBY_POS_RAW.z), 0, true);
+        scene.TeleportTo(new BS.Vector3(LOBBY_POS_RAW.x, LOBBY_SPAWN_Y, LOBBY_POS_RAW.z), 0, true);
     }
 
     // Raise the tiles at once (they may still be down from the last game, which made you fall straight
@@ -838,6 +895,8 @@
 
     // Save the fall and the run's survival time (shared by the dead zone and the watchdog).
     function recordFall() {
+        if (myGame.fell) return; // once per game
+        myGame.fell = true;
         const now = Date.now();
         captureSurvival();
         const run = (pendingSurvival && now - pendingSurvival.at < 10000) ? pendingSurvival : null;
@@ -865,6 +924,8 @@
         }
 
         if (!localPose) return;
+        // The host sees the game it just started before the room has confirmed it (sync sets myGame then).
+        if (gameRunning() && myGame.id !== gameState.gameId) return;
         if (!isInGame()) {
             // Not playing but on the tiles (the winner after the game, or after a reset): back to the
             // lobby, so nobody stands in the arena during a game they aren't in.
@@ -887,7 +948,7 @@
                 reportOut("left the arena");
                 teleportToLobby();
             }
-        } else if (now - myGame.lastTeleport > 2500) {
+        } else if (!gridBuild && now - myGame.lastTeleport > 2500) {
             // Position updates lag a teleport a little; after that, try again, then give up.
             if (myGame.tries < 3) teleportIntoArena();
             else { reportOut("never reached the arena"); teleportToLobby(); }
@@ -897,6 +958,7 @@
     // Host: drop players who are out or have left the space.
     function pruneActivePlayers() {
         if (!gameRunning()) return;
+        if (!(gameState.activePlayersList || []).length) { updateState({ status: "LOBBY", round: 0 }); return; }
         const p = pub();
         const gone = (gameState.activePlayersList || []).filter(uid => !scene.users[uid] || p[OUT_KEY_PREFIX + uid] === String(gameState.gameId));
         if (gone.length) removePlayersFromActive(gone);
@@ -938,8 +1000,12 @@
 
     // Put the tiles that are not the target colour into the drop group, then let it fall.
     async function startDrop() {
-        if (dropAnim.busy || !dropAnim.tf || (dropAnim.to === DROP_DEPTH && (dropAnim.raf || dropAnim.y === DROP_DEPTH))) return;
+        // Once per round. (Not "are the tiles down already": if a round was missed on a bad connection
+        // they may be the last round's tiles.)
+        const key = `${gameState.gameId}:${gameState.round}`;
+        if (dropAnim.busy || !dropAnim.tf || dropAnim.key === key) return;
         dropAnim.busy = true;
+        dropAnim.key = key;
         try {
             if (dropAnim.raf) { cancelAnimationFrame(dropAnim.raf); dropAnim.raf = 0; }
             if (dropAnim.y !== 0) { dropAnim.y = 0; dropAnim.to = 0; dropAnim.tf.localPosition = new BS.Vector3(0, 0, 0); }
@@ -1034,7 +1100,7 @@
     // game ends while they are still standing (the winner), so a later timer reset can't zero it.
     function captureSurvival() {
         if (gameStartTime > 0) {
-            pendingSurvival = { time: Date.now() - gameStartTime, hard: gameModeAtStart, grid: gameGridModeAtStart, at: Date.now() };
+            pendingSurvival = { time: Date.now() - gameStartTime, hard: gameModeAtStart, grid: gameGridModeAtStart, at: Date.now(), start: gameStartTime, game: gameState.gameId };
             gameStartTime = 0;
         }
     }
@@ -1089,22 +1155,20 @@
         // Survival timer logic
         const isGameFlowing = gameState.status === "SHOWING" || gameState.status === "DROPPED" || (gameState.status === "RESETTING" && gameState.round > 0);
 
+        // Nobody present is the host (e.g. everyone left during a game and someone came back later): the
+        // first player in the list takes over, or the game would stay stuck.
+        const present = Object.keys(scene.users || {}).sort();
+        if (canAct() && present.length && present[0] === scene.localUser?.uid && (gameState.currentHostUid || isGameFlowing) && !scene.users[gameState.currentHostUid]) {
+            console.log("DROP GAME: the host is gone, taking over");
+            updateState({ currentHostUid: present[0], hostStealStartTime: 0, hostStealRequesterUid: null });
+        }
+
         if (isLocalInArena && isGameFlowing) {
-            if (gameStartTime === 0) {
+            if (gameStartTime === 0 && isInGame() && !(pendingSurvival && pendingSurvival.game === gameState.gameId)) {
                 console.log("DROP GAME: Starting survival timer");
                 gameStartTime = now;
                 gameModeAtStart = gameState.hardMode;
                 gameGridModeAtStart = gameState.gridMode;
-            }
-            const hostPresent = gameState.currentHostUid && scene.users[gameState.currentHostUid];
-            if (!hostPresent) {
-                // If no host, assign temporary host by lowest UID.
-                const allUsers = Object.keys(scene.users || {}).sort();
-                if (allUsers.length === 0) return;
-                const lowestUid = allUsers[0];
-                if (!scene.users[lowestUid]) { return; } // Cannot assign host
-                console.log(`DROP GAME: No host found in LOBBY. Enforcing temporary host by lowest UID: ${lowestUid}`);
-                updateState({ currentHostUid: lowestUid, hostStealStartTime: 0, hostStealRequesterUid: null });
             }
         } else if (!isGameFlowing || (gameState.status === "LOBBY" && gameStartTime !== 0)) {
             // The game ended while we were still standing (we won, or the host reset): keep the time.
@@ -1153,9 +1217,9 @@
                 // The requester's own deadline (internet time, when both have it), so this shows when it really ends.
                 const stealAge = netTrusted('hostStealStartTime') ? netNow() - gameState.hostStealStartTime : ageOf(gameState.hostStealStartTime);
                 const remainingHost = Math.max(0, Math.ceil((TIMINGS.HOST_STEAL_DURATION - stealAge) / 1000));
-                setHostText(`<color=#ff0000>STEALING HOST: ${remainingHost}s</color>\n(Requested by: ${requester.name})`);
+                setHostText(`<color=#ff0000>STEALING HOST: ${remainingHost}s</color>\n(Requested by: ${cleanName(requester.name)})`);
             } else {
-                setHostText(hostUser ? `CURRENT HOST: ${hostUser.name}` : "NO HOST ASSIGNED");
+                setHostText(hostUser ? `CURRENT HOST: ${cleanName(hostUser.name)}` : "NO HOST ASSIGNED");
             }
         }
 
@@ -1164,7 +1228,7 @@
 
         watchLocalPlayer(steadyNow()); // its timers are all on the steady clock
         updatePadLabels(now);
-        if (isHost()) { pruneActivePlayers(); driveHostLogic(now); }
+        if (isHost() && canAct()) { pruneActivePlayers(); driveHostLogic(now); }
     }
 
     function driveHostLogic(now) {
@@ -1183,6 +1247,7 @@
                 endTime: netNow() + TIMINGS.FIRST_ROUND * 1000,
                 activePlayersList: players,
                 initialPlayersCount: players.length,
+                seed: Math.floor(Math.random() * 999999), // a different board every game
                 gameId: now,
                 winnerUid: null
             });
@@ -1197,7 +1262,7 @@
 
     function startNextRound(roundNum, seed) {
         const speedScale = gameState.hardMode ? 0.6 : 0.35;
-        const duration = Math.max(1.8, gameState.initialCountdown - (roundNum * speedScale));
+        const duration = Math.max(1.8, gameState.initialCountdown - ((roundNum - 1) * speedScale));
 
         // Calculate available colors on the board for this seed
         const availableColors = new Set();

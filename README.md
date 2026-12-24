@@ -6,7 +6,7 @@ This is a Banter SDK-powered Colour Drop game, inspired by classic minigames whe
 
 1.  **Spawn in the Lobby:** You will start in the spectator lobby area.
 2.  **Read the Rules:** Check the "HOW TO PLAY" sign in the lobby for a quick overview.
-3.  **Join the Game:** Click the **"JOIN GAME"** button to teleport to the arena.
+3.  **Join the Game:** Stand on the green **JOIN** pad. When the host clicks **START GAME**, everyone on the pad 5 seconds later is teleported to the arena. Stand anywhere else to just watch.
 4.  **Watch the Displays:** Look at the large floating displays above the arena. They will show a countdown and the **TARGET COLOR** you need to stand on.
 5.  **Find Your Tile:** Quickly move to any tile on the grid that matches the target color.
 6.  **Survive the Drop:** When the countdown ends, all tiles that are *not* the target color will disappear, causing anyone on the wrong tile to fall.
@@ -15,23 +15,26 @@ This is a Banter SDK-powered Colour Drop game, inspired by classic minigames whe
 
 ## Controls & Options (Lobby Buttons)
 
-The lobby area features a control panel with several buttons:
+Everyone has:
 
-*   **HARD MODE: [ON/OFF]**
-    *   Toggles whether the tile colors on the board reshuffle randomly each round.
-    *   If **ON**: The board layout changes every round, increasing difficulty.
-    *   If **OFF**: The board layout remains static throughout the game.
-    *   Also affects how quickly the countdown speeds up per round.
-*   **JOIN GAME**
-    *   Teleports you from the lobby to the game arena.
-    *   Starts tracking your survival time for the current game session.
-    *   If the game is in "LOBBY" status, clicking this button (or entering the arena) will initiate the game sequence.
-*   **SET: 5S / SET: 10S**
-    *   Allows the host to set the initial countdown duration for each round (5 or 10 seconds).
-*   **MUTE AUDIO / UNMUTE AUDIO**
-    *   A local-only button that toggles the countdown "tick" sound for your client.
-*   **RESET GAME**
-    *   (Host only) Resets the game state back to "LOBBY" status, clearing the current round and countdown.
+*   **CLAIM HOST**
+    *   Take over the game settings. If the current host is still here, it takes 30 seconds, and they can cancel it by clicking the button themselves.
+*   **MUTED: True / False**
+    *   Turns the countdown "tick" sound off or on, just for you.
+
+Only the host sees:
+
+*   **HARD MODE: ON / OFF** (not during a game)
+    *   If **ON**: the tile colours reshuffle every round, and the countdown speeds up faster.
+    *   If **OFF**: the tile colours stay the same for the whole game. Every game has a new board.
+*   **TILE SIZE** (lobby only)
+    *   Big 8x8 tiles or small 12x12 tiles.
+*   **INITIAL TIMER** (not during a game)
+    *   How long the first round lasts: 10, 7 or 5 seconds.
+*   **START GAME**
+    *   Starts the 5 second countdown for everyone on the JOIN pad.
+*   **RESET**
+    *   Ends the current game and goes back to the lobby.
 
 ## Scoring
 
@@ -41,13 +44,15 @@ A scoreboard is displayed in the lobby, tracking player performance across game 
 *   **Best Normal Survival:** The longest time a player has survived in a single game session while Hard Mode was OFF.
 *   **Best Hard Survival:** The longest time a player has survived in a single game session while Hard Mode was ON.
 
-Scores are updated automatically and persist across sessions within the space.
+Survival times are kept separately for 8x8 and 12x12 tiles.
+
+Scores are updated automatically and persist with the room.
 
 ## Technical Details
 
 *   **Banter SDK:** This game is built entirely using the Banter JavaScript SDK, leveraging `GameObject`s, `Component`s (BoxCollider, BanterMaterial, BanterText, BanterAudioSource, etc.), and `spaceState` for multiplayer synchronization.
 *   **Multiplayer Sync:** The core game state (current status, round, target color, random seed, timers, hard mode setting) is synchronized across all connected clients using a single `spaceState` property.
-*   **Host-Driven Logic:** The client with the lowest User ID (UID) automatically acts as the "host" to drive the game's state transitions, ensuring consistent timing and logic for all players.
-*   **Collision-Based Player State:** Player participation (`isLocalInArena`) is managed using trigger colliders rather than `userProps` due to current SDK limitations, ensuring reliable fall detection and score tracking.
+*   **Host-Driven Logic:** One player's page, the host's, drives the game's state transitions. Until someone claims host it is the client with the lowest User ID (UID), and if the host leaves, that client takes over.
+*   **Player State:** Each player's own page reports when they are on the JOIN pad and when they have fallen, using trigger colliders and their position.
 *   **Dynamic UI:** Game information (countdown, target color) is displayed on large, multi-directional UI elements above the arena for clear visibility from all angles.
-*   **Score Persistence:** Player fall counts and best survival times are stored in `spaceState` as JSON objects per user, allowing scores to persist.
+*   **Score Persistence:** Player fall counts and best survival times are stored in `spaceState` as JSON objects per user, so they stay with the room.
